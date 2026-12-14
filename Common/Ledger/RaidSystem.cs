@@ -289,7 +289,7 @@ namespace Hysteria.Common.Ledger
 			FactionMemory mem = ledger.Of(faction);
 			float fearMult = 1f - Math.Min(0.4f, mem.Fear / 250f);
 
-			int budget = (int)(eraBase * levelMult * shareMult * capability * fearMult);
+			int budget = (int)(eraBase * levelMult * shareMult * capability * fearMult * Features.DefenceSystem.BudgetMultiplier);
 			return Math.Clamp(budget, 4, 90);
 		}
 

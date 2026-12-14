@@ -18,7 +18,8 @@ namespace Hysteria.Common.Features
 		Vanilla,
 		HyperModded,
 		Spice,
-		Hardcore
+		Hardcore,
+		HoldTheTown
 	}
 
 	// The knobs that do not have config fields yet. Defaults are the
@@ -32,6 +33,9 @@ namespace Hysteria.Common.Features
 		public float FleeChanceMultiplier;
 		public bool HollowHoursEnabled;
 		public bool TributeEnabled;
+		// Active tower defence: beacons, barricades, mid-raid
+		// tribute. Opt-in only; every other preset stays ambient.
+		public bool TowerDefenceEnabled;
 	}
 
 	public static class Presets
@@ -45,6 +49,7 @@ namespace Hysteria.Common.Features
 			HysteriaPreset.HyperModded => "Hyper-modded",
 			HysteriaPreset.Spice => "Spice my run",
 			HysteriaPreset.Hardcore => "Hardcore",
+			HysteriaPreset.HoldTheTown => "Hold the town",
 			_ => "Custom"
 		};
 
@@ -60,6 +65,8 @@ namespace Hysteria.Common.Features
 				"Your playthrough got boring. This fixes that, a bit rudely.",
 			HysteriaPreset.Hardcore =>
 				"Everything on, minimal mercy. You knew what you clicked.",
+			HysteriaPreset.HoldTheTown =>
+				"Active defence. Beacons, barricades, buy-offs. Your walls are a strategy now.",
 			_ => "Your own mix."
 		};
 
@@ -88,6 +95,15 @@ namespace Hysteria.Common.Features
 				FleeChanceMultiplier = 1.4f,
 				HollowHoursEnabled = true,
 				TributeEnabled = true
+			},
+			HysteriaPreset.HoldTheTown => new PresetKnobs {
+				RaidBudgetMultiplier = 1.15f,
+				AdaptationSpeed = 1.25f,
+				AttentionGainMultiplier = 1.1f,
+				FleeChanceMultiplier = 1.0f,
+				HollowHoursEnabled = true,
+				TributeEnabled = true,
+				TowerDefenceEnabled = true
 			},
 			_ => new PresetKnobs { // Vanilla and Custom
 				RaidBudgetMultiplier = 1f,
@@ -152,6 +168,12 @@ namespace Hysteria.Common.Features
 					config.CritterWarningsEnabled = true;
 					config.ForecastEnabled = true;
 					break;
+				case HysteriaPreset.HoldTheTown:
+					config.Level = HysteriaLevel.Frenzy;
+					config.ProbesEnabled = true;
+					config.CritterWarningsEnabled = true;
+					config.ForecastEnabled = true;
+					break;
 				default:
 					// Custom: leave the config exactly as the
 					// player set it.
@@ -181,7 +203,8 @@ namespace Hysteria.Common.Features
 			// if it is either, else Custom.
 			if (config.Level == HysteriaLevel.Frenzy && config.ProbesEnabled
 				&& (CurrentPreset == HysteriaPreset.HyperModded
-					|| CurrentPreset == HysteriaPreset.Spice))
+					|| CurrentPreset == HysteriaPreset.Spice
+					|| CurrentPreset == HysteriaPreset.HoldTheTown))
 				return CurrentPreset;
 			return HysteriaPreset.Custom;
 		}
