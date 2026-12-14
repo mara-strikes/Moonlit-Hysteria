@@ -1,0 +1,3 @@
+displayName = Moonlit Hysteria
+author = mara
+version = 0.1.0
