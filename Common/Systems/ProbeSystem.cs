@@ -44,16 +44,34 @@ namespace Hysteria.Common.Systems
 			var probe = npc.GetGlobalNPC<ProbeSystem>();
 			probe.isProbe = true;
 			probe.arc = arc;
+			// Vanilla Goblin Scout despawns eagerly; a probe that
+			// despawns silently never records its outcome.
+			npc.despawnEncouraged = false;
+			npc.timeLeft = 60 * 60 * 10;
 			npc.netUpdate = true;
 
 			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info(
 				$"Probe spawned from {arc} at tile {(int)(pos.X / 16f)},{(int)(pos.Y / 16f)}");
 		}
 
+		// Never let vanilla despawn eat a probe: our own escape/kill
+		// logic records the outcome and deactivates it.
+		public override bool CheckActive(NPC npc)
+		{
+			if (!isProbe || outcomeRecorded)
+				return true;
+			npc.despawnEncouraged = false;
+			npc.timeLeft = 60 * 60 * 10;
+			return false;
+		}
+
 		public override void PostAI(NPC npc)
 		{
 			if (!isProbe || !npc.active)
 				return;
+			npc.despawnEncouraged = false;
+			if (npc.timeLeft < 60 * 60)
+				npc.timeLeft = 60 * 60 * 10;
 
 			Vector2 anchor = TownAnchor.AnchorWorld;
 			float distToTown = Vector2.Distance(npc.Center, anchor);

@@ -56,15 +56,15 @@ namespace Hysteria.Common.Systems
 			bool highAttention = DirectorSystem.Attention > DirectorSystem.AttentionCap() * 0.5f;
 
 			if (probeComing)
-				return "Something has been watching the town. It may come closer tonight.";
+				return "A scout was seen near town today, so keep an eye out tonight.";
 			if (fullMoon && highAttention)
-				return "The moon is full tonight, and the town has been loud lately. Expect company.";
+				return "The moon is full tonight and the town has drawn a lot of attention, so expect company.";
 			if (fullMoon)
-				return "The moon is full tonight. The night will be busy, but nothing unusual.";
+				return "The moon is full tonight, but nothing unusual is expected.";
 			if (Main.raining && highAttention)
-				return "Rain tonight. Things move quieter in the rain, so keep an eye out.";
+				return "Rain is coming tonight, and enemies are harder to hear in the rain.";
 			if (highAttention)
-				return "The Guide thinks the wilds are paying attention to this place. He may be right.";
+				return "The Guide thinks the wilds are paying attention to this place, and he may be right.";
 
 			return null; // quiet night, say nothing
 		}

@@ -1,0 +1,42 @@
+Mods: {
+	Hysteria: {
+		Configs: {
+			HysteriaServerConfig: {
+				DisplayName: World Settings
+				Headers: {
+					Director: Director
+				}
+				Level: {
+					Label: Hysteria level
+					Tooltip: How hard the world pushes back. This changes enemy behaviour, not their health or damage.
+				}
+				ProbesEnabled: {
+					Label: Probes
+					Tooltip: Scouts watch the town before raids. Turn this off for quieter nights.
+				}
+				CritterWarningsEnabled: {
+					Label: Critter warnings
+					Tooltip: Birds scatter and fireflies drop before trouble arrives.
+				}
+				ForecastEnabled: {
+					Label: Dusk forecast
+					Tooltip: A short message at dusk when the night ahead needs attention.
+				}
+			}
+			HysteriaClientConfig: {
+				DisplayName: Personal Settings
+				Headers: {
+					PersonalPressure: Personal Pressure
+				}
+				PersonalPressure: {
+					Label: How much the horde cares about you
+					Tooltip: Lower this if raids are ruining your night. Raise it if you want to be hunted. Other players do not see this setting.
+				}
+				ChattinessLevel: {
+					Label: Chattiness
+					Tooltip: How much the town talks about what is coming.
+				}
+			}
+		}
+	}
+}

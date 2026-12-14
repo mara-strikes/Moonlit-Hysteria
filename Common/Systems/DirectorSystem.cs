@@ -29,11 +29,20 @@ namespace Hysteria.Common.Systems
 		public static HysteriaServerConfig ServerConfig =>
 			ModContent.GetInstance<HysteriaServerConfig>();
 
-		public override void OnWorldLoad()
+		// Reset in ClearWorld, not OnWorldLoad: LoadWorldData runs
+		// before OnWorldLoad, so zeroing there wipes saved state.
+		public override void ClearWorld()
 		{
 			Attention = 0f;
 			NightCount = 0;
 			LastProbeNight = -10;
+			LastProbeArc = EntryArc.West;
+			ProbeEscapedLastTime = false;
+			ProbePlannedTonight = false;
+		}
+
+		public override void OnWorldLoad()
+		{
 			ProbePlannedTonight = false;
 			wasDaytime = Main.dayTime;
 			TownAnchor.Refresh();
@@ -58,7 +67,7 @@ namespace Hysteria.Common.Systems
 			// Attention decays. Faster during the day, faster still when
 			// the town is small and nothing loud is happening. Peaceful
 			// building is supposed to calm the world down, not feed it.
-			float decay = Main.dayTime ? 0.35f : 0.1f;
+			float decay = Main.dayTime ? 0.03f : 0.01f; // per second; soft enough that town/loud inputs can reach threshold
 			Attention = Utils.Clamp(Attention - decay, 0f, AttentionCap());
 
 			// A lived-in town is mildly interesting to the wilds.

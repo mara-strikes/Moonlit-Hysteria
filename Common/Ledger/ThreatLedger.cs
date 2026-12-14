@@ -200,13 +200,25 @@ namespace Hysteria.Common.Ledger
 		public int DayCount { get; private set; }
 		private bool wasDayTime = true;
 
-		public override void OnWorldLoad()
+		// Reset in ClearWorld, not OnWorldLoad: LoadWorldData runs
+		// before OnWorldLoad, so zeroing there wipes saved state.
+		public override void ClearWorld()
 		{
 			Factions = new Dictionary<Faction, FactionMemory>();
 			foreach (Faction f in Enum.GetValues(typeof(Faction)))
 				Factions[f] = new FactionMemory();
 			Attention = 0f;
 			DayCount = 0;
+		}
+
+		public override void OnWorldLoad()
+		{
+			if (Factions == null || Factions.Count == 0)
+			{
+				Factions = new Dictionary<Faction, FactionMemory>();
+				foreach (Faction f in Enum.GetValues(typeof(Faction)))
+					Factions[f] = new FactionMemory();
+			}
 			wasDayTime = Main.dayTime;
 		}
 
@@ -353,9 +365,9 @@ namespace Hysteria.Common.Ledger
 		public string AdaptationHint(Faction faction)
 		{
 			var (melee, ranged, flyer) = CompositionKnobs(faction);
-			if (flyer > 1.2f) return "They have stopped walking into the traps. Expect wings this time.";
-			if (ranged > 1.2f) return "They are keeping their distance now. Watch the sides.";
-			if (melee > 1.2f) return "They are coming in close and fast this time.";
+			if (flyer > 1.2f) return "They have stopped walking into the traps, so expect more flying enemies this time.";
+			if (ranged > 1.2f) return "They are keeping their distance now, so watch the sides.";
+			if (melee > 1.2f) return "They are bringing more close-range enemies this time.";
 			return null;
 		}
 
@@ -495,7 +507,7 @@ namespace Hysteria.Common.Ledger
 				DayCount++;
 				foreach (FactionMemory mem in Factions.Values)
 					mem.DecayDay();
-				Attention = Math.Max(0f, Attention * 0.7f - 5f);
+				Attention = Math.Max(0f, Attention * 0.85f - 2f);
 			}
 			wasDayTime = Main.dayTime;
 		}
@@ -510,6 +522,8 @@ namespace Hysteria.Common.Ledger
 
 		public override void LoadWorldData(TagCompound tag)
 		{
+			if (Factions == null)
+				Factions = new Dictionary<Faction, FactionMemory>();
 			Attention = tag.GetFloat("attention");
 			DayCount = tag.GetInt("dayCount");
 			foreach (Faction f in Enum.GetValues(typeof(Faction)))

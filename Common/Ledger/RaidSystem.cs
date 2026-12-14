@@ -368,6 +368,10 @@ namespace Hysteria.Common.Ledger
 			raid.IsLeader = isLeader;
 			raid.Faction = faction;
 			raid.Anchor = anchor;
+			// Raid squads spawn far from town; vanilla despawn would
+			// eat them before they arrive.
+			npc.despawnEncouraged = false;
+			npc.timeLeft = 60 * 60 * 10;
 			squad.Add(index);
 			squadSpawned++;
 
@@ -399,7 +403,7 @@ namespace Hysteria.Common.Ledger
 			npc.knockBackResist = Math.Max(npc.knockBackResist, 0.5f);
 
 			if (!string.IsNullOrEmpty(leader.GrudgePlayerKey))
-				Announce($"{leader.Name} is back, and still has it in for {leader.GrudgePlayerKey}.");
+				Announce($"{leader.Name} is back, and still remembers {leader.GrudgePlayerKey}.");
 		}
 
 		private void UpdateRaid(ThreatLedger ledger)
@@ -440,7 +444,7 @@ namespace Hysteria.Common.Ledger
 					if (npc != null && npc.active)
 						npc.GetGlobalNPC<RaidNPC>().Retreating = true;
 				}
-				Announce("They are breaking off. Whatever gets away will remember this.");
+				Announce("The raid is breaking off, and the survivors will remember this.");
 			}
 
 			if (alive == 0 && wavesLeft <= 0)
@@ -493,7 +497,7 @@ namespace Hysteria.Common.Ledger
 					coins = (int)(coins * 1.5f);
 				Item.NewItem(new EntitySource_Misc("HysteriaRaidReward"),
 					anchor, ItemID.GoldCoin, Math.Max(1, coins / 10000));
-				Announce("The town held. They left in a hurry, and left coin behind.");
+				Announce("The town held, and the raiders left some coin behind.");
 			}
 
 			ledger.AddAttention(-25f);
@@ -509,7 +513,7 @@ namespace Hysteria.Common.Ledger
 				return;
 			Vector2 pos = TownAnchor() + new Vector2(Main.rand.Next(-200, 200), -40f);
 			Item.NewItem(new EntitySource_Misc("HysteriaTruceGift"), pos, ItemID.GoldCoin, Main.rand.Next(1, 4));
-			Announce("Something was left at the edge of town. A gift, apparently.");
+			Announce("Something was left at the edge of town, apparently as a gift.");
 		}
 
 		private string TelegraphLine(Faction faction, EntryArc arc, ThreatLedger ledger)
@@ -570,10 +574,25 @@ namespace Hysteria.Common.Ledger
 		private DamageClass lastDamageClass;
 		private int retargetTimer;
 
+		public override bool CheckActive(NPC npc)
+		{
+			if (!IsRaid || Retreating)
+				return true;
+			npc.despawnEncouraged = false;
+			npc.timeLeft = 60 * 60 * 10;
+			return false;
+		}
+
 		public override void PostAI(NPC npc)
 		{
 			if (!IsRaid || npc.boss)
 				return;
+			if (!Retreating)
+			{
+				npc.despawnEncouraged = false;
+				if (npc.timeLeft < 60 * 60)
+					npc.timeLeft = 60 * 60 * 10;
+			}
 
 			if (Retreating)
 			{
@@ -682,7 +701,7 @@ namespace Hysteria.Common.Ledger
 					mem.Leader.Alive = false;
 					mem.Fear = Math.Min(100f, mem.Fear + 25f);
 					string name = string.IsNullOrEmpty(mem.Leader.Name) ? "Their leader" : mem.Leader.Name;
-					RaidSystem.Announce($"{name} is dead. The rest have lost their nerve.");
+					RaidSystem.Announce($"{name} is dead, and the rest are retreating.");
 					mem.Leader.Name = "";
 					mem.Leader.GrudgePlayerKey = "";
 					mem.Leader.Scars = 0;
