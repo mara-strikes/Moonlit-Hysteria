@@ -16,6 +16,7 @@ namespace Hysteria.Common.Systems
 
 		private bool isProbe;
 		private EntryArc arc;
+		private global::Hysteria.Common.Ledger.Faction faction;
 		private int observeTimer;
 		private int probeTicks;
 		private int fleeTimer;
@@ -45,6 +46,7 @@ namespace Hysteria.Common.Systems
 			var probe = npc.GetGlobalNPC<ProbeSystem>();
 			probe.isProbe = true;
 			probe.arc = arc;
+			probe.faction = global::Hysteria.Common.Features.ModCallApi.FactionFor(npc);
 			// Vanilla Goblin Scout despawns eagerly; a probe that
 			// despawns silently never records its outcome.
 			npc.despawnEncouraged = false;
@@ -150,6 +152,25 @@ namespace Hysteria.Common.Systems
 				return;
 			outcomeRecorded = true;
 			DirectorSystem.RecordProbeOutcome(arc, escaped);
+			// The ledger learns too: a wiped probe feeds faction fear
+			// and arc memory (next raid avoids that arc); a scout let
+			// go builds truce for players who were home to spare it.
+			if (Main.netMode != NetmodeID.MultiplayerClient)
+			{
+				var ledger = global::Hysteria.Common.Ledger.ThreatLedger.Instance;
+				ledger.RecordProbeOutcome(faction, wipedClean: !escaped, arc);
+				if (escaped)
+				{
+					Vector2 anchor = TownAnchor.AnchorWorld;
+					for (int i = 0; i < Main.maxPlayers; i++)
+					{
+						Player player = Main.player[i];
+						if (player != null && player.active && !player.dead
+							&& Vector2.DistanceSquared(player.Center, anchor) < 1600f * 1600f)
+							ledger.RecordSparedScout(faction, player.name);
+					}
+				}
+			}
 			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info(
 				$"Probe from {arc} {(escaped ? "escaped" : "was killed")}");
 		}

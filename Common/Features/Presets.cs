@@ -1,5 +1,9 @@
+using System.IO;
 using Hysteria.Common.Config;
+using Terraria;
+using Terraria.ID;
 using Terraria.ModLoader;
+using Terraria.ModLoader.IO;
 
 namespace Hysteria.Common.Features
 {
@@ -130,6 +134,8 @@ namespace Hysteria.Common.Features
 		// write (should not happen after load).
 		public static bool Apply(HysteriaPreset preset)
 		{
+			if (Main.netMode == NetmodeID.MultiplayerClient)
+				return false; // host rules only
 			var config = ModContent.GetInstance<HysteriaServerConfig>();
 			if (config == null)
 				return false;
@@ -182,7 +188,16 @@ namespace Hysteria.Common.Features
 
 			CurrentPreset = preset;
 			Current = KnobsFor(preset);
+			config.Preset = preset;
+			if (Main.netMode == NetmodeID.Server)
+				PresetSystem.Broadcast();
 			return true;
+		}
+
+		internal static void SetCurrent(HysteriaPreset preset)
+		{
+			CurrentPreset = preset;
+			Current = KnobsFor(preset);
 		}
 
 		// Which preset the live config currently matches, or Custom.
@@ -207,6 +222,52 @@ namespace Hysteria.Common.Features
 					|| CurrentPreset == HysteriaPreset.HoldTheTown))
 				return CurrentPreset;
 			return HysteriaPreset.Custom;
+		}
+	}
+
+	// Per-world preset persistence + join/transition sync. Without
+	// this, HoldTheTown in world A leaked into world B.
+	public class PresetSystem : ModSystem
+	{
+		public const byte SyncPacketId = 0xD3; // D0 player, D1 director, D2 hollow hours
+
+		public override void ClearWorld() =>
+			Presets.SetCurrent(HysteriaPreset.Vanilla);
+
+		public override void SaveWorldData(TagCompound tag) =>
+			tag["preset"] = (int)Presets.CurrentPreset;
+
+		public override void LoadWorldData(TagCompound tag)
+		{
+			int value = tag.ContainsKey("preset") ? tag.GetInt("preset")
+				: (int)HysteriaPreset.Vanilla;
+			var preset = System.Enum.IsDefined(typeof(HysteriaPreset), value)
+				? (HysteriaPreset)value : HysteriaPreset.Vanilla;
+			Presets.SetCurrent(preset);
+			var config = ModContent.GetInstance<HysteriaServerConfig>();
+			if (config != null)
+				config.Preset = preset;
+		}
+
+		public override void NetSend(BinaryWriter writer) =>
+			writer.Write((byte)Presets.CurrentPreset);
+
+		public override void NetReceive(BinaryReader reader) =>
+			Presets.SetCurrent((HysteriaPreset)reader.ReadByte());
+
+		internal static void Broadcast()
+		{
+			ModPacket packet = ModContent.GetInstance<global::Hysteria.Hysteria>().GetPacket();
+			packet.Write(SyncPacketId);
+			packet.Write((byte)Presets.CurrentPreset);
+			packet.Send();
+		}
+
+		internal static void HandleSyncPacket(BinaryReader reader, int whoAmI)
+		{
+			if (Main.netMode != NetmodeID.MultiplayerClient)
+				return;
+			Presets.SetCurrent((HysteriaPreset)reader.ReadByte());
 		}
 	}
 }

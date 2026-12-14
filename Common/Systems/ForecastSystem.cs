@@ -32,19 +32,7 @@ namespace Hysteria.Common.Systems
 			string line = BuildLine();
 			if (line == null)
 				return;
-			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYST-ANNOUNCE] " + line);
-
-			if (Main.netMode == NetmodeID.Server)
-			{
-				ChatHelper.BroadcastChatMessage(
-					NetworkText.FromLiteral(line), new Color(180, 190, 220));
-			}
-			else if (Main.netMode == NetmodeID.SinglePlayer)
-			{
-				var client = ModContent.GetInstance<HysteriaClientConfig>();
-				if (client.ChattinessLevel != Chattiness.Silent)
-					Main.NewText(line, new Color(180, 190, 220));
-			}
+			Announcer.Announce(line, new Color(180, 190, 220));
 		}
 
 		private static string BuildLine()

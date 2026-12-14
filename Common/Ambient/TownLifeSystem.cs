@@ -140,7 +140,21 @@ namespace Hysteria.Common.Ambient
 		{
 			if (!npc.homeless)
 				return new Vector2(npc.homeTileX * 16f + 8f, npc.homeTileY * 16f + 8f);
-			return HasTown ? TownAnchor : npc.Center;
+			// Homeless: nearest housed home, never the multi-town
+			// average midpoint in the wilderness.
+			Vector2 best = npc.Center;
+			float bestDist = float.MaxValue;
+			for (int i = 0; i < Main.maxNPCs; i++)
+			{
+				NPC other = Main.npc[i];
+				if (!other.active || !other.townNPC || other.homeless)
+					continue;
+				var home = new Vector2(other.homeTileX * 16f + 8f,
+					other.homeTileY * 16f + 8f);
+				float d = Vector2.DistanceSquared(home, npc.Center);
+				if (d < bestDist) { bestDist = d; best = home; }
+			}
+			return best;
 		}
 
 		/// <summary>

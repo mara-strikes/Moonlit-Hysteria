@@ -1,5 +1,8 @@
 using System.ComponentModel;
 using Terraria.ModLoader.Config;
+using Hysteria.Common.Features;
+using Terraria;
+using Terraria.ID;
 
 namespace Hysteria.Common.Config
 {
@@ -20,6 +23,23 @@ namespace Hysteria.Common.Config
 
 		[DefaultValue(true)]
 		public bool ForecastEnabled;
+
+		// Kill switch for friendly/town NPC steering (SPEC: every
+		// system has one).
+		[DefaultValue(true)]
+		public bool FriendlyAIEnabled;
+
+		// UI entry for presets: picking one applies its bundle.
+		[DefaultValue(HysteriaPreset.Vanilla)]
+		public HysteriaPreset Preset;
+
+		public override void OnChanged()
+		{
+			if (Main.netMode == NetmodeID.MultiplayerClient)
+				return;
+			if (Preset != Presets.CurrentPreset)
+				Presets.Apply(Preset);
+		}
 	}
 
 	public enum HysteriaLevel

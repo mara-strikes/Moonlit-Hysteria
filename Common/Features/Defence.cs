@@ -3,12 +3,14 @@ using System.Collections.Generic;
 using Hysteria.Common.Ambient;
 using Hysteria.Common.Ledger;
 using Microsoft.Xna.Framework;
+using Hysteria.Common.Systems;
 using Terraria;
 using Terraria.Chat;
 using Terraria.DataStructures;
 using Terraria.ID;
 using Terraria.Localization;
 using Terraria.ModLoader;
+using Terraria.ModLoader.IO;
 
 namespace Hysteria.Common.Features
 {
@@ -44,8 +46,13 @@ namespace Hysteria.Common.Features
 	{
 		private int tickTimer;
 		private int scanTimer;
-		private bool raidWasActive;
+		private int seenRaidId;
 		private bool boughtOff;
+		private float ratingAtRaidStart;
+		// Copper actually paid by the defence bonus for the last
+		// raid, so Fun's top-up subtracts reality, not a re-read
+		// of a rating that may have moved since.
+		public static int LastBonusPaidCopper { get; private set; }
 		private struct BarricadedDoor
 		{
 			public Point Origin;
@@ -56,6 +63,8 @@ namespace Hysteria.Common.Features
 			public short[] FrameX;
 			public short[] FrameY;
 			public short ClosedFrameX;
+			public short ClosedFrameYBase;
+			public int ClosedColumn;
 		}
 		private readonly List<BarricadedDoor> barricadedDoors = new List<BarricadedDoor>();
 		private readonly List<Point> beacons = new List<Point>();
@@ -85,10 +94,52 @@ namespace Hysteria.Common.Features
 		public override void ClearWorld()
 		{
 			DefenceRating = 0f;
-			raidWasActive = false;
+			seenRaidId = 0;
 			boughtOff = false;
 			barricadedDoors.Clear();
 			beacons.Clear();
+		}
+
+		// Barricade records persist: exiting mid-raid saves closed
+		// doors in the world file, so the record must survive too
+		// or they never reopen. On load, no raid is running, so
+		// restore immediately.
+		public override void SaveWorldData(TagCompound tag)
+		{
+			var list = new System.Collections.Generic.List<TagCompound>();
+			foreach (BarricadedDoor d in barricadedDoors)
+			{
+				list.Add(new TagCompound {
+					["x"] = d.Origin.X, ["y"] = d.Origin.Y,
+					["fx"] = d.FrameX, ["fy"] = d.FrameY,
+					["cfx"] = d.ClosedFrameX, ["cfy"] = d.ClosedFrameYBase,
+					["col"] = d.ClosedColumn
+				});
+			}
+			tag["barricadedDoors"] = list;
+		}
+
+		public override void LoadWorldData(TagCompound tag)
+		{
+			barricadedDoors.Clear();
+			if (!tag.ContainsKey("barricadedDoors"))
+				return;
+			foreach (TagCompound d in tag.GetList<TagCompound>("barricadedDoors"))
+			{
+				barricadedDoors.Add(new BarricadedDoor {
+					Origin = new Point(d.GetInt("x"), d.GetInt("y")),
+					FrameX = d.Get<short[]>("fx"), FrameY = d.Get<short[]>("fy"),
+					ClosedFrameX = d.GetShort("cfx"),
+					ClosedFrameYBase = d.GetShort("cfy"),
+					ClosedColumn = d.GetInt("col")
+				});
+			}
+		}
+
+		public override void OnWorldLoad()
+		{
+			if (barricadedDoors.Count > 0 && !RaidSystem.IsRaidActive)
+				RestoreDoors();
 		}
 
 		public override void PostUpdateWorld()
@@ -108,13 +159,28 @@ namespace Hysteria.Common.Features
 				ScanDefence(anchor);
 			}
 
-			bool raidActive = AnyRaidNpc();
-			if (raidActive && !raidWasActive)
+			// Authoritative lifecycle: wave gaps and buy-off
+			// despawn create zero-NPC windows that are not raid end.
+			bool raidActive = RaidSystem.IsRaidActive;
+			if (raidActive && RaidSystem.RaidId != seenRaidId)
+			{
+				seenRaidId = RaidSystem.RaidId;
 				OnRaidStart(anchor);
-			if (!raidActive && raidWasActive)
+			}
+			else if (!raidActive && seenRaidId != 0
+				&& seenRaidId == RaidSystem.RaidId)
+			{
+				seenRaidId = 0;
 				OnRaidEnd(anchor);
-			raidWasActive = raidActive;
+			}
 
+			if (raidActive)
+			{
+				// Town alert + critter threat refresh all raid long,
+				// on every preset, not just Hold the Town beacons.
+				TownLifeSystem.SetAlert(180);
+				ThreatCache.SetExternalThreat(anchor, 1f, 180);
+			}
 			if (!raidActive || !TowerDefenceActive)
 				return;
 
@@ -164,10 +230,16 @@ namespace Hysteria.Common.Features
 							|| tile.TileType == TileID.ChineseLanterns)
 						{
 							lights++;
-							// One beacon point per fixture, not per
-							// tile of it.
-							if (tile.TileFrameX == 0 && tile.TileFrameY == 0)
-								beacons.Add(new Point(x, y));
+							// One beacon per fixture, style-aware:
+							// campfire is 3x2 (style stride 54px),
+							// lanterns 1x2 (style stride 18px). Origin
+							// frame is not 0,0 for styled fixtures.
+							int w = tile.TileType == TileID.Campfire ? 3 : 1;
+							int col = tile.TileFrameX / 18 % w;
+							int row = tile.TileFrameY / 18 % 2;
+							var origin = new Point(x - col, y - row);
+							if (!beacons.Contains(origin) && beacons.Count < 64)
+								beacons.Add(origin);
 						}
 						else if (tile.TileType == TileID.Torches)
 							lights++;
@@ -180,6 +252,17 @@ namespace Hysteria.Common.Features
 					if (tile.LiquidAmount > 0 && tile.LiquidType == LiquidID.Lava)
 						lava++;
 				}
+			}
+
+			// Cap beacons to nearest 32: unbounded fixtures made
+			// BeaconField O(raiders x beacons) with sqrt each.
+			if (beacons.Count > 32)
+			{
+				beacons.Sort((a, b) =>
+					Vector2.DistanceSquared(new Vector2(a.X * 16f, a.Y * 16f), anchor)
+					.CompareTo(Vector2.DistanceSquared(
+						new Vector2(b.X * 16f, b.Y * 16f), anchor)));
+				beacons.RemoveRange(32, beacons.Count - 32);
 			}
 
 			// Weighted, then log-scaled. Traps and wiring are real
@@ -198,21 +281,12 @@ namespace Hysteria.Common.Features
 
 		// ---- raid lifecycle ------------------------------------------
 
-		private static bool AnyRaidNpc()
-		{
-			for (int i = 0; i < Main.maxNPCs; i++)
-			{
-				NPC npc = Main.npc[i];
-				if (npc != null && npc.active
-					&& npc.GetGlobalNPC<RaidNPC>().IsRaid)
-					return true;
-			}
-			return false;
-		}
 
 		private void OnRaidStart(Vector2 anchor)
 		{
 			boughtOff = false;
+			ratingAtRaidStart = DefenceRating;
+			LastBonusPaidCopper = 0;
 			if (!TowerDefenceActive)
 				return;
 			BarricadeDoors(anchor);
@@ -230,9 +304,13 @@ namespace Hysteria.Common.Features
 			// Defence bonus, self-applied until RaidSystem reads
 			// PayoutMultiplier directly. Only if the town actually
 			// invested; an open field earns nothing extra.
-			if (DefenceRating >= 0.25f && !boughtOff)
+			bool townHeld = RaidSystem.LastKilled
+				>= Math.Max(2, RaidSystem.LastSpawned / 2);
+			if (ratingAtRaidStart >= 0.25f && !boughtOff
+				&& !RaidSystem.LastBoughtOff && townHeld)
 			{
-				int gold = Math.Max(1, (int)(DefenceRating * 4f));
+				int gold = Math.Max(1, (int)(ratingAtRaidStart * 4f));
+				LastBonusPaidCopper = gold * 10000;
 				Item.NewItem(new EntitySource_Misc("HysteriaDefenceBonus"),
 					anchor, ItemID.GoldCoin, gold);
 				Announce("The defences held, and it shows in what the raiders left behind.");
@@ -268,12 +346,18 @@ namespace Hysteria.Common.Features
 					var origin = new Point(left, top);
 					if (!seen.Add(origin))
 						continue;
-					short styleFrameX = (short)(tile.TileFrameX / 36 * 36);
+					// Style lives in TileFrameY (54px per style);
+					// swing direction in TileFrameX: >=36 opened to
+					// the left, so the doorway is the right column.
+					short styleFrameY = (short)(tile.TileFrameY / 54 * 54);
+					int closedColumn = tile.TileFrameX >= 36 ? left + 1 : left;
 					var record = new BarricadedDoor {
 						Origin = origin,
 						FrameX = new short[6],
 						FrameY = new short[6],
-						ClosedFrameX = styleFrameX
+						ClosedFrameX = 0,
+						ClosedFrameYBase = styleFrameY,
+						ClosedColumn = closedColumn
 					};
 					int cell = 0;
 					for (int xx = left; xx <= left + 1; xx++)
@@ -289,10 +373,10 @@ namespace Hysteria.Common.Features
 							Main.tile[xx, yy].ClearTile();
 					for (int yy = top; yy <= top + 2; yy++)
 					{
-						Tile dt = Main.tile[left, yy];
+						Tile dt = Main.tile[closedColumn, yy];
 						dt.ResetToType(TileID.ClosedDoor);
-						dt.TileFrameX = styleFrameX;
-						dt.TileFrameY = (short)((yy - top) * 18);
+						dt.TileFrameX = 0;
+						dt.TileFrameY = (short)(styleFrameY + (yy - top) * 18);
 					}
 					barricadedDoors.Add(record);
 					if (Main.netMode == NetmodeID.Server)
@@ -314,21 +398,23 @@ namespace Hysteria.Common.Features
 				// still be our closed door, swing column must
 				// still be empty.
 				bool unchanged = true;
+				int swingColumn = door.ClosedColumn == door.Origin.X
+					? door.Origin.X + 1 : door.Origin.X;
 				for (int yy = door.Origin.Y; yy <= door.Origin.Y + 2 && unchanged; yy++)
 				{
-					Tile closed = Main.tile[door.Origin.X, yy];
-					Tile swing = Main.tile[door.Origin.X + 1, yy];
+					Tile closed = Main.tile[door.ClosedColumn, yy];
+					Tile swing = Main.tile[swingColumn, yy];
 					if (closed == null || !closed.HasTile
 						|| closed.TileType != TileID.ClosedDoor
 						|| closed.TileFrameX != door.ClosedFrameX
-						|| closed.TileFrameY != (short)((yy - door.Origin.Y) * 18)
+						|| closed.TileFrameY != (short)(door.ClosedFrameYBase + (yy - door.Origin.Y) * 18)
 						|| swing == null || swing.HasTile)
 						unchanged = false;
 				}
 				if (!unchanged)
 					continue;
 				for (int yy = door.Origin.Y; yy <= door.Origin.Y + 2; yy++)
-					Main.tile[door.Origin.X, yy].ClearTile();
+					Main.tile[door.ClosedColumn, yy].ClearTile();
 				int cell = 0;
 				for (int xx = door.Origin.X; xx <= door.Origin.X + 1; xx++)
 					for (int yy = door.Origin.Y; yy <= door.Origin.Y + 2; yy++)
@@ -361,12 +447,14 @@ namespace Hysteria.Common.Features
 					continue;
 				foreach (Point beacon in beacons)
 				{
-					Vector2 pos = new Vector2(beacon.X * 16f, beacon.Y * 16f);
-					if (Vector2.Distance(npc.Center, pos) <= BeaconSlowRadiusPixels)
+					Vector2 pos = new Vector2(beacon.X * 16f + 8f, beacon.Y * 16f + 8f);
+					if (Vector2.DistanceSquared(npc.Center, pos) <=
+						BeaconSlowRadiusPixels * BeaconSlowRadiusPixels)
 					{
-						// Ward light: delay, not damage. Raiders
-						// push through it slower, full stop.
-						npc.velocity *= 0.92f;
+						// Ward light: delay, not damage. 0.75 per
+						// 30-tick poll is a real push-through cost;
+						// 0.92 was negligible.
+						npc.velocity *= 0.75f;
 						break;
 					}
 				}
@@ -377,30 +465,57 @@ namespace Hysteria.Common.Features
 
 		private void MaybeMidRaidTribute(Vector2 anchor)
 		{
+			if (!Presets.Current.TributeEnabled)
+				return;
+			// Gather first, mutate never until threshold and a living
+			// nearby donor are both confirmed. Below 1 gold, every
+			// coin stays exactly where it fell.
+			var stacks = new List<(int index, long value, long perCoin)>();
 			long coins = 0;
 			for (int i = 0; i < Main.maxItems; i++)
 			{
 				Item item = Main.item[i];
 				if (item == null || !item.active || item.stack <= 0)
 					continue;
-				long value = item.type switch {
-					ItemID.CopperCoin => item.stack,
-					ItemID.SilverCoin => item.stack * 100L,
-					ItemID.GoldCoin => item.stack * 10000L,
-					ItemID.PlatinumCoin => item.stack * 1000000L,
+				long perCoin = item.type switch {
+					ItemID.CopperCoin => 1L,
+					ItemID.SilverCoin => 100L,
+					ItemID.GoldCoin => 10000L,
+					ItemID.PlatinumCoin => 1000000L,
 					_ => 0L
 				};
-				if (value == 0
+				if (perCoin == 0
 					|| Vector2.Distance(item.Center, anchor) > TributeRadiusPixels)
 					continue;
-				coins += value;
-				item.active = false;
-				if (Main.netMode == NetmodeID.Server)
-					NetMessage.SendData(MessageID.SyncItem, -1, -1, null, i);
+				stacks.Add((i, perCoin * item.stack, perCoin));
+				coins += perCoin * item.stack;
 			}
-			// A token coin is not a buy-off. One gold minimum.
 			if (coins < 10000)
 				return;
+			string donor = NearestPlayerKey(anchor);
+			if (donor == null)
+				return;
+
+			// Consume only enough to reach the buy-off, smallest
+			// denominations first, partial stacks split. Death drops
+			// and other players' excess coins are not ours to eat.
+			stacks.Sort((a, b) => a.perCoin.CompareTo(b.perCoin));
+			long taken = 0;
+			foreach (var (index, value, perCoin) in stacks)
+			{
+				if (taken >= 10000)
+					break;
+				Item item = Main.item[index];
+				long need = 10000 - taken;
+				int takeCoins = (int)Math.Min(item.stack,
+					(need + perCoin - 1) / perCoin);
+				item.stack -= takeCoins;
+				taken += takeCoins * perCoin;
+				if (item.stack <= 0)
+					item.active = false;
+				if (Main.netMode == NetmodeID.Server)
+					NetMessage.SendData(MessageID.SyncItem, -1, -1, null, index);
+			}
 
 			ThreatLedger ledger = ThreatLedger.Instance;
 			Faction faction = Faction.Wilds;
@@ -414,9 +529,9 @@ namespace Hysteria.Common.Features
 					break;
 				}
 			}
-			string donor = NearestPlayerKey(anchor);
-			ledger.OfferTribute(faction, donor, coins);
+			ledger.OfferTribute(faction, donor, taken);
 			boughtOff = true;
+			ModContent.GetInstance<RaidSystem>()?.NoteBuyOff();
 			KeepRetreating();
 			Announce("They took the coin and left. Cheaper than a funeral, probably.");
 		}
@@ -435,31 +550,26 @@ namespace Hysteria.Common.Features
 
 		private static string NearestPlayerKey(Vector2 anchor)
 		{
-			string best = "unknown";
+			string best = null;
 			float bestDist = float.MaxValue;
 			for (int i = 0; i < Main.maxPlayers; i++)
 			{
 				Player player = Main.player[i];
-				if (player == null || !player.active)
+				if (player == null || !player.active || player.dead)
 					continue;
 				float dist = Vector2.Distance(player.Center, anchor);
+				if (dist > TributeRadiusPixels * 2f)
+					continue;
 				if (dist < bestDist)
 				{
 					bestDist = dist;
-					best = player.name;
+					best = player.GetModPlayer<HysteriaPlayer>().PlayerKey;
 				}
 			}
 			return best;
 		}
 
-		internal static void Announce(string line)
-		{
-			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYST-ANNOUNCE] " + line);
-			if (Main.netMode == NetmodeID.SinglePlayer)
-				Main.NewText(line, 255, 200, 120);
-			else if (Main.netMode == NetmodeID.Server)
-				ChatHelper.BroadcastChatMessage(
-					NetworkText.FromLiteral(line), new Color(255, 200, 120));
-		}
+		internal static void Announce(string line) =>
+			Announcer.Announce(line, new Color(255, 200, 120));
 	}
 }

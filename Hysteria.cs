@@ -1,6 +1,7 @@
 using System.IO;
 using Hysteria.Common.Features;
 using Hysteria.Common.Ledger;
+using Hysteria.Common.Systems;
 using Terraria.ModLoader;
 
 namespace Hysteria
@@ -16,6 +17,15 @@ namespace Hysteria
 			{
 				case HysteriaPlayer.SyncPacketId:
 					HysteriaPlayer.HandleSyncPacket(reader, whoAmI);
+					break;
+				case DirectorSystem.SyncPacketId:
+					DirectorSystem.HandleSyncPacket(reader, whoAmI);
+					break;
+				case PresetSystem.SyncPacketId:
+					PresetSystem.HandleSyncPacket(reader, whoAmI);
+					break;
+				case HollowHoursSystem.SyncPacketId:
+					HollowHoursSystem.HandleSyncPacket(reader, whoAmI);
 					break;
 			}
 		}

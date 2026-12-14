@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Hysteria.Common.Config;
+using Hysteria.Common.Features;
 using Hysteria.Common.Ledger;
 using Microsoft.Xna.Framework;
 using Terraria;
@@ -98,6 +99,7 @@ namespace Hysteria.Common.NPCs
 		private const int MaxFarPressurePerPlayer = 2;
 
 		private static readonly List<NPC> Leaders = new List<NPC>();
+		private static readonly List<int> LeaderTypes = new List<int>();
 		private static readonly DamageClass[] PlayerWeapon = new DamageClass[Main.maxPlayers];
 		private static readonly int[] PlayerPotionTick = new int[Main.maxPlayers];
 		private static readonly int[] PlayerHealTick = new int[Main.maxPlayers];
@@ -110,6 +112,12 @@ namespace Hysteria.Common.NPCs
 		private int farTimer;
 
 		public static IReadOnlyList<NPC> ActiveLeaders => Leaders;
+		public static bool LeaderSlotValid(int i) =>
+			i < Leaders.Count && i < LeaderTypes.Count &&
+			Leaders[i] != null && Leaders[i].active &&
+			Leaders[i].type == LeaderTypes[i] &&
+			(Leaders[i].GetGlobalNPC<MoraleGlobalNPC>().IsLeader ||
+			 Leaders[i].GetGlobalNPC<RaidNPC>().IsLeader);
 
 		public static DamageClass WeaponOf(int playerIndex) =>
 			playerIndex >= 0 && playerIndex < Main.maxPlayers
@@ -165,6 +173,7 @@ namespace Hysteria.Common.NPCs
 		private static void RefreshLeaders()
 		{
 			Leaders.Clear();
+			LeaderTypes.Clear();
 			for (int i = 0; i < Main.maxNPCs && Leaders.Count < 16; i++)
 			{
 				NPC npc = Main.npc[i];
@@ -172,7 +181,10 @@ namespace Hysteria.Common.NPCs
 					continue;
 				if (npc.GetGlobalNPC<MoraleGlobalNPC>().IsLeader ||
 					npc.GetGlobalNPC<RaidNPC>().IsLeader)
+				{
 					Leaders.Add(npc);
+					LeaderTypes.Add(npc.type);
+				}
 			}
 		}
 
@@ -209,6 +221,8 @@ namespace Hysteria.Common.NPCs
 			var config = ModContent.GetInstance<HysteriaServerConfig>();
 			if (config == null || config.Level == HysteriaLevel.Calm)
 				return;
+			if (TraitClassifier.EventActive())
+				return;
 
 			var candidates = new List<NPC>(MaxCandidates);
 			for (int i = 0; i < Main.maxNPCs && candidates.Count < MaxCandidates; i++)
@@ -236,7 +250,7 @@ namespace Hysteria.Common.NPCs
 				{
 					NPC x = candidates[a];
 					NPC y = candidates[b];
-					if (ThreatLedger.FactionForNPC(x) == ThreatLedger.FactionForNPC(y))
+					if (ModCallApi.FactionFor(x) == ModCallApi.FactionFor(y))
 						continue;
 					float dist = Vector2.Distance(x.Center, y.Center);
 					if (dist < 200f || dist > 1100f)
@@ -245,9 +259,9 @@ namespace Hysteria.Common.NPCs
 					// it reads as circling, not a staring contest.
 					Vector2 offset = new Vector2(0f, -60f);
 					SteerGlobalNPC.SetSteer(x, SteerMode.HoldRange,
-						y.Center + offset, 0.18f, 150, 260f);
+						y.Center + offset, 0.18f, 150, 260f, SteerPriority.Ambient);
 					SteerGlobalNPC.SetSteer(y, SteerMode.HoldRange,
-						x.Center - offset, 0.18f, 150, 260f);
+						x.Center - offset, 0.18f, 150, 260f, SteerPriority.Ambient);
 					pairs++;
 					break;
 				}
@@ -269,6 +283,13 @@ namespace Hysteria.Common.NPCs
 				return;
 			if (Main.dayTime && config.Level == HysteriaLevel.Stirring)
 				return; // daytime stirring stays gentle
+			// Never stack on a boss/event night: that player already
+			// has a problem with a health bar.
+			if (TraitClassifier.EventActive())
+				return;
+			for (int i = 0; i < Main.maxNPCs; i++)
+				if (Main.npc[i].active && Main.npc[i].boss)
+					return;
 
 			Vector2 anchor = RaidSystem.TownAnchor();
 			ThreatLedger ledger = ThreatLedger.Instance;
@@ -300,13 +321,27 @@ namespace Hysteria.Common.NPCs
 					if (dist < 500f)
 						continue; // already on them, vanilla is handling it
 					EnemyTraits traits = TraitClassifier.Classify(npc);
-					if (traits.Handling == Handling.Exempt)
+					// Only understood, steerable, non-dumb ambient
+					// hostiles. Never raid/scout/leader/segment/
+					// event/dumb diverted from their actual job.
+					if (traits.Handling != Handling.Steerable &&
+						traits.Handling != Handling.MayFlee)
 						continue;
-					Faction faction = ThreatLedger.FactionForNPC(npc);
+					if (traits.IsSegment || traits.IsEventEnemy)
+						continue;
+					if (Behaviour.TierFor(npc, traits) == Intelligence.Dumb)
+						continue;
+					if (npc.GetGlobalNPC<RaidNPC>().IsRaid ||
+						npc.GetGlobalNPC<MoraleGlobalNPC>().IsScout ||
+						npc.GetGlobalNPC<MoraleGlobalNPC>().IsLeader ||
+						npc.GetGlobalNPC<MoraleGlobalNPC>().IsFleeing)
+						continue;
+					Faction faction = ModCallApi.FactionFor(npc);
 					if (ledger != null && ledger.Of(faction).IsAtTruce(hp.PlayerKey))
 						continue;
+					float w = 0.22f * MathHelper.Clamp(hp.TargetWeight, 0.3f, 1.5f);
 					SteerGlobalNPC.SetSteer(npc, SteerMode.BiasToward,
-						p.Center, 0.22f, 180);
+						p.Center, w, 180, 0f, SteerPriority.Ambient);
 					steered++;
 				}
 				_ = nearby; // counted for future tuning hooks
@@ -359,6 +394,9 @@ namespace Hysteria.Common.NPCs
 		private int panicUntilTick;
 		private PanicMode panic = PanicMode.None;
 		private int lastAttacker = -1;
+		private string lastAttackerKey = "";
+		private int lastAttackerTick;
+		private int tierTick;
 		private float flankSign = 1f;
 
 		public Intelligence Tier => tier;
@@ -402,6 +440,9 @@ namespace Hysteria.Common.NPCs
 			if (Main.netMode == NetmodeID.MultiplayerClient)
 				return;
 			lastAttacker = attacker;
+			lastAttackerTick = (int)Main.GameUpdateCount;
+			lastAttackerKey = attacker >= 0 && attacker < Main.maxPlayers
+				? Main.player[attacker]?.name ?? "" : "";
 			EnsureTier(npc);
 			int now = (int)Main.GameUpdateCount;
 			if (now < repositionCooldownUntilTick || Panic != PanicMode.None)
@@ -424,7 +465,7 @@ namespace Hysteria.Common.NPCs
 					if (burst < 0.10f)
 						return;
 					SteerGlobalNPC.SetSteer(npc, SteerMode.BiasAway,
-						p.Center, 0.20f, 25);
+						p.Center, 0.20f, 25, 0f, SteerPriority.High);
 					repositionCooldownUntilTick = now + 90;
 					break;
 				default: // Cunning, Tactician
@@ -440,7 +481,7 @@ namespace Hysteria.Common.NPCs
 					Vector2 side = new Vector2(-away.Y, away.X) * flankSign;
 					Vector2 anchor = npc.Center + side * 220f + away * 90f;
 					SteerGlobalNPC.SetSteer(npc, SteerMode.BiasToward,
-						anchor, SteerGlobalNPC.MaxWeight, 35);
+						anchor, SteerGlobalNPC.MaxWeight, 35, 0f, SteerPriority.High);
 					repositionUntilTick = now + 35;
 					repositionCooldownUntilTick = now + (tier == Intelligence.Tactician ? 100 : 140);
 					break;
@@ -467,7 +508,7 @@ namespace Hysteria.Common.NPCs
 
 			Faction faction = npc.GetGlobalNPC<RaidNPC>().IsRaid
 				? npc.GetGlobalNPC<RaidNPC>().Faction
-				: ThreatLedger.FactionForNPC(npc);
+				: ModCallApi.FactionFor(npc);
 			PanicMode factionMode = Behaviour.FactionPanic(faction);
 			int now = (int)Main.GameUpdateCount;
 			int affected = 0;
@@ -480,12 +521,30 @@ namespace Hysteria.Common.NPCs
 				if (Vector2.DistanceSquared(other.Center, npc.Center) >
 					1000f * 1000f)
 					continue;
-				bool sameSide = other.GetGlobalNPC<RaidNPC>().IsRaid ||
-					ThreatLedger.FactionForNPC(other) == faction;
+				var otherRaid = other.GetGlobalNPC<RaidNPC>();
+				bool sameSide = otherRaid.IsRaid
+					? otherRaid.Faction == faction
+					: !npc.GetGlobalNPC<RaidNPC>().IsRaid &&
+					  ModCallApi.FactionFor(other) == faction;
 				if (!sameSide)
 					continue;
-				if (other.GetGlobalNPC<MoraleGlobalNPC>().IsLeader)
+				if (other.GetGlobalNPC<MoraleGlobalNPC>().IsLeader ||
+					otherRaid.IsLeader)
 					continue;
+				EnemyTraits otherTraits = TraitClassifier.Classify(other);
+				if (otherTraits.Handling == Handling.Exempt ||
+					otherTraits.Handling == Handling.AmbientOnly ||
+					otherTraits.IsSegment || otherTraits.IsEventEnemy)
+					continue;
+				ThreatLedger ledger = ThreatLedger.Instance;
+				if (ledger != null && other.target >= 0 &&
+					other.target < Main.maxPlayers)
+				{
+					Player tp = Main.player[other.target];
+					if (tp != null && tp.active &&
+						ledger.Of(faction).IsAtTruce(tp.name))
+						continue;
+				}
 
 				var behaviour = other.GetGlobalNPC<BehaviourGlobalNPC>();
 				behaviour.EnsureTier(other);
@@ -513,6 +572,10 @@ namespace Hysteria.Common.NPCs
 			if (!BehaviourSystem.Usable(npc))
 				return;
 
+			var serverConfig = ModContent.GetInstance<HysteriaServerConfig>();
+			if (serverConfig != null && serverConfig.Level == HysteriaLevel.Calm &&
+				Panic == PanicMode.None)
+				return;
 			EnsureTier(npc);
 			if (tier == Intelligence.Dumb && Panic == PanicMode.None)
 				return; // dumb stays dumb, vanilla drives
@@ -523,6 +586,11 @@ namespace Hysteria.Common.NPCs
 			if (MoraleSystem.IsPlayerIdle(target.whoAmI) &&
 				!npc.GetGlobalNPC<RaidNPC>().IsRaid)
 				return; // farm-friendly, same rule as morale
+			// Personal pressure is real ambiently too: a low-pressure
+			// player does not get stalked/adapted against.
+			if (!npc.GetGlobalNPC<RaidNPC>().IsRaid &&
+				target.GetModPlayer<HysteriaPlayer>().TargetWeight < 0.3f)
+				return;
 
 			EnemyTraits traits = TraitClassifier.Classify(npc);
 
@@ -531,13 +599,15 @@ namespace Hysteria.Common.NPCs
 			{
 				if (!traits.NeverFlees)
 					SteerGlobalNPC.SetSteer(npc, SteerMode.BiasAway,
-						target.Center, SteerGlobalNPC.MaxWeight, ThinkInterval + 5);
+						target.Center, SteerGlobalNPC.MaxWeight, ThinkInterval + 5,
+						0f, SteerPriority.Critical);
 				return;
 			}
 			if (Panic == PanicMode.Frenzy)
 			{
 				SteerGlobalNPC.SetSteer(npc, SteerMode.BiasToward,
-					target.Center, SteerGlobalNPC.MaxWeight, ThinkInterval + 5);
+					target.Center, SteerGlobalNPC.MaxWeight, ThinkInterval + 5,
+					0f, SteerPriority.Critical);
 				return;
 			}
 
@@ -554,7 +624,7 @@ namespace Hysteria.Common.NPCs
 			ThreatLedger ledger = ThreatLedger.Instance;
 			Faction faction = npc.GetGlobalNPC<RaidNPC>().IsRaid
 				? npc.GetGlobalNPC<RaidNPC>().Faction
-				: ThreatLedger.FactionForNPC(npc);
+				: ModCallApi.FactionFor(npc);
 			if (ledger != null && !npc.GetGlobalNPC<RaidNPC>().IsRaid &&
 				ledger.Of(faction).IsAtTruce(target.name))
 				return;
@@ -579,7 +649,7 @@ namespace Hysteria.Common.NPCs
 					Vector2 slot = leader.Center +
 						new Vector2(flankSign * 90f, 0f);
 					SteerGlobalNPC.SetSteer(npc, SteerMode.BiasToward,
-						slot, 0.24f, ThinkInterval + 5);
+						slot, 0.24f, ThinkInterval + 5, 0f, SteerPriority.High);
 					return;
 				}
 			}
@@ -650,7 +720,7 @@ namespace Hysteria.Common.NPCs
 			// Low, has not drunk, tactician: hold off and bait it.
 			// Cunning does not think this far ahead.
 			if (tier == Intelligence.Tactician && hpFrac < 0.35f &&
-				sincePotion > 60 * 20 && dist < 700f)
+				sincePotion > 60 * 60 && dist < 700f) // sickness is 60s
 			{
 				SteerGlobalNPC.SetSteer(npc, SteerMode.HoldRange,
 					target.Center, 0.22f, ThinkInterval + 5, 560f);
@@ -660,7 +730,7 @@ namespace Hysteria.Common.NPCs
 			if (weapon == null)
 				return false;
 
-			if (weapon == DamageClass.Melee)
+			if (weapon.CountsAsClass(DamageClass.Melee))
 			{
 				// Melee player: do not feed the sword. Ranged and
 				// caster hold further out; melee enemies circle at
@@ -684,7 +754,7 @@ namespace Hysteria.Common.NPCs
 				return false;
 			}
 
-			if (weapon == DamageClass.Ranged || weapon == DamageClass.Magic)
+			if (weapon.CountsAsClass(DamageClass.Ranged) || weapon.CountsAsClass(DamageClass.Magic))
 			{
 				// Shooter/caster player: straight lines die. Close
 				// on a zigzag flank, side flips occasionally so the
@@ -702,7 +772,7 @@ namespace Hysteria.Common.NPCs
 				return false;
 			}
 
-			if (weapon == DamageClass.Summon)
+			if (weapon.CountsAsClass(DamageClass.Summon))
 			{
 				// Summoner: minions are not the problem, the player
 				// is. Ignore the swarm, go for the source.
@@ -718,16 +788,25 @@ namespace Hysteria.Common.NPCs
 
 		private void EnsureTier(NPC npc)
 		{
-			if (tierKnown)
+			int now = (int)Main.GameUpdateCount;
+			// Re-evaluate periodically: promotion, registration, and
+			// instance flag flips must not freeze at first sight.
+			if (tierKnown && now - tierTick < 300)
 				return;
 			tierKnown = true;
-			tier = Behaviour.TierFor(npc, TraitClassifier.Classify(npc));
-			// Stable per-individual flank side, no RNG stream burn.
+			tierTick = now;
+			EnemyTraits traits = TraitClassifier.Classify(npc);
+			tier = Behaviour.TierFor(npc, traits);
 			flankSign = (npc.whoAmI % 2 == 0) ? 1f : -1f;
-			// A marked leader is never dumb: it got the job somehow.
-			if ((npc.GetGlobalNPC<MoraleGlobalNPC>().IsLeader ||
-				npc.GetGlobalNPC<RaidNPC>().IsLeader) &&
-				tier < Intelligence.Cunning)
+			// Leader floor, capped by appropriateness: a slime or
+			// unknown promoted to leader does not gain tactics.
+			bool leader = npc.GetGlobalNPC<MoraleGlobalNPC>().IsLeader ||
+				npc.GetGlobalNPC<RaidNPC>().IsLeader;
+			if (leader && tier < Intelligence.Cunning &&
+				(traits.Handling == Handling.MayFlee ||
+				 traits.Handling == Handling.Steerable) &&
+				!traits.IsSegment && !traits.IsEventEnemy &&
+				npc.aiStyle != 1 && traits.LifeMax >= 40)
 				tier = Intelligence.Cunning;
 		}
 
@@ -736,12 +815,21 @@ namespace Hysteria.Common.NPCs
 			NPC best = null;
 			float bestDist = LeaderRadius * LeaderRadius;
 			IReadOnlyList<NPC> leaders = BehaviourSystem.ActiveLeaders;
+			Faction myFaction = npc.GetGlobalNPC<RaidNPC>().IsRaid
+				? npc.GetGlobalNPC<RaidNPC>().Faction
+				: ThreatLedger.FactionForNPC(npc);
 			for (int i = 0; i < leaders.Count; i++)
 			{
+				if (!BehaviourSystem.LeaderSlotValid(i))
+					continue; // stale / slot-reused leader
 				NPC leader = leaders[i];
-				if (leader == null || !leader.active ||
-					leader.whoAmI == npc.whoAmI)
+				if (leader.whoAmI == npc.whoAmI)
 					continue;
+				Faction leaderFaction = leader.GetGlobalNPC<RaidNPC>().IsRaid
+					? leader.GetGlobalNPC<RaidNPC>().Faction
+					: ThreatLedger.FactionForNPC(leader);
+				if (leaderFaction != myFaction)
+					continue; // no cross-faction cohesion
 				float d = Vector2.DistanceSquared(npc.Center, leader.Center);
 				if (d < bestDist)
 				{
@@ -754,10 +842,12 @@ namespace Hysteria.Common.NPCs
 
 		private Player TargetPlayer(NPC npc)
 		{
-			if (lastAttacker >= 0 && lastAttacker < Main.maxPlayers)
+			if (lastAttacker >= 0 && lastAttacker < Main.maxPlayers &&
+				(int)Main.GameUpdateCount - lastAttackerTick < 60 * 10)
 			{
 				Player attacker = Main.player[lastAttacker];
 				if (attacker != null && attacker.active && !attacker.dead &&
+					attacker.name == lastAttackerKey &&
 					Vector2.Distance(npc.Center, attacker.Center) < 1600f)
 					return attacker;
 			}

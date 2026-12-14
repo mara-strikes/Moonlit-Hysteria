@@ -18,6 +18,7 @@ namespace Hysteria.Common.Ledger
 	{
 		// 0..200, mirrors the client config. 100 is normal.
 		public int PersonalPressure { get; private set; } = 100;
+		public Chattiness ChattinessLevel { get; private set; } = Chattiness.Vanilla;
 
 		// Opt-in challenge mark: scouts track you, leaders focus you,
 		// raid rewards improve. Two separate sources, never conflated:
@@ -36,6 +37,7 @@ namespace Hysteria.Common.Ledger
 		// director never scans inventories per frame.
 		public float Capability { get; private set; } = 1f;
 		private int capabilityTimer;
+		private int miningTimer;
 
 		// Stationary/idle detection for farm-friendly defaults. A player
 		// who has not moved or swung in a while gets vanilla ambient
@@ -81,7 +83,10 @@ namespace Hysteria.Common.Ledger
 		{
 			var config = ModContent.GetInstance<HysteriaClientConfig>();
 			if (config != null)
+			{
 				PersonalPressure = Math.Clamp(config.PersonalPressure, 0, 200);
+				ChattinessLevel = config.ChattinessLevel;
+			}
 		}
 
 		// Called when the client config slider moves mid-session
@@ -92,6 +97,9 @@ namespace Hysteria.Common.Ledger
 		public void ApplyPersonalPressure(int pressure)
 		{
 			PersonalPressure = Math.Clamp(pressure, 0, 200);
+			var config = ModContent.GetInstance<HysteriaClientConfig>();
+			if (config != null)
+				ChattinessLevel = config.ChattinessLevel;
 		}
 
 		public void SetChallengeMark(bool marked)
@@ -115,6 +123,16 @@ namespace Hysteria.Common.Ledger
 			else
 			{
 				IdleTicks++;
+			}
+
+			// Mining is loud. Throttled, server-side only, small:
+			// attention is a slow signal, not a per-swing meter.
+			if (Main.netMode != NetmodeID.MultiplayerClient
+				&& Player.controlUseItem && Player.HeldItem != null
+				&& Player.HeldItem.pick > 0 && ++miningTimer >= 300)
+			{
+				miningTimer = 0;
+				ThreatLedger.Instance?.AddAttention(0.1f, AttentionWeight);
 			}
 
 			if (++capabilityTimer >= 300)
@@ -166,13 +184,15 @@ namespace Hysteria.Common.Ledger
 			var clone = (HysteriaPlayer)targetCopy;
 			clone.PersonalPressure = PersonalPressure;
 			clone.ManualChallengeMark = ManualChallengeMark;
+			clone.ChattinessLevel = ChattinessLevel;
 		}
 
 		public override void SendClientChanges(ModPlayer clientPlayer)
 		{
 			var clone = (HysteriaPlayer)clientPlayer;
 			if (clone.PersonalPressure != PersonalPressure
-				|| clone.ManualChallengeMark != ManualChallengeMark)
+				|| clone.ManualChallengeMark != ManualChallengeMark
+				|| clone.ChattinessLevel != ChattinessLevel)
 			{
 				SendSync(toWho: -1, fromWho: Player.whoAmI);
 			}
@@ -187,6 +207,7 @@ namespace Hysteria.Common.Ledger
 			packet.Write((byte)Player.whoAmI);
 			packet.Write((short)PersonalPressure);
 			packet.Write(ManualChallengeMark);
+			packet.Write((byte)ChattinessLevel);
 			packet.Send(toWho, fromWho);
 		}
 
@@ -195,6 +216,15 @@ namespace Hysteria.Common.Ledger
 			int playerIndex = reader.ReadByte();
 			int pressure = reader.ReadInt16();
 			bool mark = reader.ReadBoolean();
+			// Chattiness byte appended; tolerate older packets.
+			Chattiness chattiness = Chattiness.Vanilla;
+			try { chattiness = (Chattiness)reader.ReadByte(); } catch { }
+			// Server only accepts a client speaking for itself. A
+			// modified client must not set another player's pressure
+			// or mark; server-originated relays arrive on clients,
+			// where this check does not apply.
+			if (Main.netMode == NetmodeID.Server && playerIndex != whoAmI)
+				return;
 			if (playerIndex < 0 || playerIndex >= Main.maxPlayers)
 				return;
 			Player player = Main.player[playerIndex];
@@ -203,6 +233,7 @@ namespace Hysteria.Common.Ledger
 			var hp = player.GetModPlayer<HysteriaPlayer>();
 			hp.PersonalPressure = Math.Clamp(pressure, 0, 200);
 			hp.ManualChallengeMark = mark;
+			hp.ChattinessLevel = chattiness;
 
 			// Server relays so every client agrees on targeting weights.
 			if (Main.netMode == NetmodeID.Server)

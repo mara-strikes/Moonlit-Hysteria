@@ -30,7 +30,8 @@ namespace Hysteria.Common.Features
 
 		// Raid observation. References, not indices: NPC slots reuse.
 		private readonly HashSet<NPC> seenRaid = new HashSet<NPC>();
-		private bool raidWasActive;
+		private int seenRaidId;
+		private int scoutRewardDay = -100;
 		private int raidSpawned;
 		private int raidKilled;
 		private Faction raidFaction = Faction.Wilds;
@@ -51,7 +52,8 @@ namespace Hysteria.Common.Features
 		public override void ClearWorld()
 		{
 			seenRaid.Clear();
-			raidWasActive = false;
+			seenRaidId = 0;
+			scoutRewardDay = -100;
 			raidSpawned = 0;
 			raidKilled = 0;
 			leaderName = "";
@@ -111,10 +113,15 @@ namespace Hysteria.Common.Features
 		// was feeding gets weaker, and the town pays a little coin.
 		internal void OnScoutIntercepted(NPC npc)
 		{
+			// Once per night: interception is counterplay, not a farm.
+			int today = ThreatLedger.Instance.DayCount;
+			if (scoutRewardDay == today)
+				return;
+			scoutRewardDay = today;
 			ThreatLedger ledger = ThreatLedger.Instance;
-			Faction faction = ThreatLedger.FactionForNPC(npc);
-			ledger.AddAttention(-12f);
-			DirectorSystem.AddAttention(-6f);
+			Faction faction = ModCallApi.FactionFor(npc);
+			// One attention economy now; a single deduction.
+			ledger.AddAttention(-4f);
 			FactionMemory mem = ledger.Of(faction);
 			mem.Fear = Math.Min(100f, mem.Fear + 8f);
 
@@ -147,7 +154,6 @@ namespace Hysteria.Common.Features
 
 		private void ObserveRaid()
 		{
-			bool raidActive = false;
 			for (int i = 0; i < Main.maxNPCs; i++)
 			{
 				NPC npc = Main.npc[i];
@@ -156,7 +162,6 @@ namespace Hysteria.Common.Features
 				var raid = npc.GetGlobalNPC<RaidNPC>();
 				if (!raid.IsRaid)
 					continue;
-				raidActive = true;
 				raidFaction = raid.Faction;
 				if (seenRaid.Add(npc))
 					raidSpawned++;
@@ -169,14 +174,21 @@ namespace Hysteria.Common.Features
 				}
 			}
 
-			if (raidActive && !raidWasActive)
+			if (RaidSystem.IsRaidActive && RaidSystem.RaidId != seenRaidId)
 			{
+				seenRaidId = RaidSystem.RaidId;
 				troubleLastNight = true;
 				leaderDiedThisRaid = false;
+				raidSpawned = 0;
+				raidKilled = 0;
+				seenRaid.Clear();
 			}
-			if (!raidActive && raidWasActive)
+			else if (!RaidSystem.IsRaidActive && seenRaidId != 0
+				&& seenRaidId == RaidSystem.RaidId)
+			{
+				seenRaidId = 0;
 				OnRaidEnd();
-			raidWasActive = raidActive;
+			}
 		}
 
 		internal void NoteRaidKill(NPC npc, bool wasLeader)
@@ -216,8 +228,16 @@ namespace Hysteria.Common.Features
 
 		private void OnRaidEnd()
 		{
-			int spawned = raidSpawned;
-			int killed = raidKilled;
+			// Authoritative counts: pooled NPC slots in a HashSet
+			// undercount when slots reuse mid-raid.
+			int spawned = RaidSystem.LastSpawned;
+			int killed = RaidSystem.LastKilled;
+			if (RaidSystem.LastBoughtOff)
+			{
+				seenRaid.Clear();
+				announcedLeader = null;
+				return; // bought off: no payout on top of tribute
+			}
 			seenRaid.Clear();
 			raidSpawned = 0;
 			raidKilled = 0;
@@ -266,8 +286,7 @@ namespace Hysteria.Common.Features
 			if (marked)
 				baseCoins = (int)(baseCoins * 1.5f);
 			float alreadyPaid = Math.Max(1, baseCoins / 10000) * 10000f;
-			if (DefenceSystem.DefenceRating >= 0.25f)
-				alreadyPaid += Math.Max(1, (int)(DefenceSystem.DefenceRating * 4f)) * 10000f;
+			alreadyPaid += DefenceSystem.LastBonusPaidCopper;
 
 			int remainder = (int)(target - alreadyPaid);
 			if (remainder < 100) // less than a silver: not worth a drop
@@ -368,23 +387,8 @@ namespace Hysteria.Common.Features
 
 		private static string Pick(string[] lines) => lines[Main.rand.Next(lines.Length)];
 
-		internal static void Announce(string line)
-		{
-			// Silent chattiness means silent, at least where we can
-			// see the client config. Server broadcast cannot read
-			// per-client settings; that needs a packet, flagged.
-			if (Main.netMode == NetmodeID.SinglePlayer)
-			{
-				var client = ModContent.GetInstance<HysteriaClientConfig>();
-				if (client != null && client.ChattinessLevel == Chattiness.Silent)
-					return;
-			}
-			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYST-ANNOUNCE] " + line);
-			if (Main.netMode == NetmodeID.SinglePlayer)
-				Main.NewText(line, 255, 220, 160);
-			else if (Main.netMode == NetmodeID.Server)
-				ChatHelper.BroadcastChatMessage(NetworkText.FromLiteral(line), new Color(255, 220, 160));
-		}
+		internal static void Announce(string line) =>
+			Announcer.Announce(line, new Color(255, 220, 160));
 
 		public override void SaveWorldData(TagCompound tag)
 		{
@@ -420,8 +424,7 @@ namespace Hysteria.Common.Features
 				return;
 			}
 
-			bool scoutType = npc.type == NPCID.GoblinScout
-				|| npc.type == NPCID.PirateDeckhand;
+			bool scoutType = npc.type == NPCID.GoblinScout;
 			if (scoutType && DirectorSystem.ProbeTonight && !Main.dayTime
 				&& Vector2.Distance(npc.Center, RaidSystem.TownAnchor()) < 120f * 16f)
 				fun.OnScoutIntercepted(npc);

@@ -6,6 +6,14 @@ using Terraria.ModLoader;
 
 namespace Hysteria.Common.NPCs
 {
+	public enum SteerPriority
+	{
+		Ambient = 0, // skirmish, far-pressure: first to be overwritten
+		Normal = 1,  // behaviour spacing/stalking
+		High = 2,    // raid cohesion, repositioning
+		Critical = 3 // flee, panic, scout/leader retreat
+	}
+
 	public enum SteerMode
 	{
 		None,
@@ -34,6 +42,7 @@ namespace Hysteria.Common.NPCs
 		private float weight;
 		private float holdDistance;
 		private int expiryTick;
+		private SteerPriority priority;
 		private float cruiseSpeed; // observed, smoothed
 
 		public bool IsSteering => mode != SteerMode.None;
@@ -41,18 +50,28 @@ namespace Hysteria.Common.NPCs
 
 		// Director/morale entry point. Weight is clamped; duration in ticks.
 		public static void SetSteer(NPC npc, SteerMode mode, Vector2 anchor,
-			float weight, int durationTicks, float holdDistance = 0f)
+			float weight, int durationTicks, float holdDistance = 0f,
+			SteerPriority priority = SteerPriority.Normal)
 		{
 			if (npc == null || !npc.active)
 				return;
 			EnemyTraits traits = TraitClassifier.Classify(npc);
-			if (traits.Handling == Handling.Exempt)
+			if (traits.Handling == Handling.Exempt || traits.IsSegment ||
+				traits.IsEventEnemy)
+				return;
+			var existing = npc.GetGlobalNPC<SteerGlobalNPC>();
+			// A live higher-priority order (flee/panic/raid) is never
+			// overwritten by ambient theatre.
+			if (existing.mode != SteerMode.None &&
+				(int)Main.GameUpdateCount < existing.expiryTick &&
+				priority < existing.priority)
 				return;
 			// Unknown/ambient enemies only ever get the gentlest bias,
 			// and never a flee order (morale enforces that too).
 			float cap = traits.Handling == Handling.AmbientOnly ? 0.12f : MaxWeight;
 
-			var steer = npc.GetGlobalNPC<SteerGlobalNPC>();
+			var steer = existing;
+			steer.priority = priority;
 			steer.mode = mode;
 			steer.anchor = anchor;
 			steer.weight = MathHelper.Clamp(weight, 0f, cap);
@@ -64,7 +83,9 @@ namespace Hysteria.Common.NPCs
 		{
 			if (npc == null)
 				return;
-			npc.GetGlobalNPC<SteerGlobalNPC>().mode = SteerMode.None;
+			var steer = npc.GetGlobalNPC<SteerGlobalNPC>();
+			steer.mode = SteerMode.None;
+			steer.priority = SteerPriority.Ambient;
 		}
 
 		public override void PostAI(NPC npc)
@@ -137,12 +158,25 @@ namespace Hysteria.Common.NPCs
 				delta = Vector2.Normalize(delta) * maxDelta;
 			npc.velocity += delta;
 
-			// Speed cap near own cruise. Fleeing gets a little headroom
-			// so a scout can actually leave; nothing gets to teleport.
+			// Speed cap near own cruise, horizontal only for ground
+			// types and never truncating a fall, knockback, or dash:
+			// if vanilla already had it moving faster than the cap
+			// before our bias, that speed is vanilla's business.
 			float cap = cruise * (mode == SteerMode.BiasAway ? 1.25f : 1.10f);
-			float newSpeed = npc.velocity.Length();
-			if (newSpeed > cap)
-				npc.velocity *= cap / newSpeed;
+			if (traits.Movement == MovementFamily.Ground)
+			{
+				if (Math.Abs(npc.velocity.X) > cap &&
+					Math.Abs(npc.velocity.X) <= cap + MaxAccelPerTick)
+					npc.velocity.X = Math.Sign(npc.velocity.X) * cap;
+			}
+			else if (npc.velocity.Y >= -cap)
+			{
+				// Flyers/swimmers: cap total only when not in a
+				// knockback/dash spike (pre-bias speed near cruise).
+				float newSpeed = npc.velocity.Length();
+				if (newSpeed > cap && newSpeed <= cap + MaxAccelPerTick * 2f)
+					npc.velocity *= cap / newSpeed;
+			}
 
 			// Face travel direction for ground humanoids so fleeing
 			// does not moonwalk. Direction only, never ai[].

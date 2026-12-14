@@ -1,4 +1,5 @@
 using System;
+using Hysteria.Common.Config;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.ID;
@@ -38,6 +39,10 @@ namespace Hysteria.Common.Ambient
 				return;
 			if (!npc.townNPC || !npc.friendly)
 				return;
+			var config = ModContent.GetInstance<HysteriaServerConfig>();
+			if (config != null && !config.FriendlyAIEnabled)
+				return; // kill switch
+			bool calm = config != null && config.Level == HysteriaLevel.Calm;
 
 			// Stagger: town NPCs are few, but there is no reason to steer
 			// every one of them every tick.
@@ -45,10 +50,12 @@ namespace Hysteria.Common.Ambient
 				return;
 
 			bool hurt = npc.life < npc.lifeMax * 0.35f;
-			if (TownLifeSystem.IsAlert || hurt)
+			// Calm: no ambient steering; only hurt NPCs head home.
+			if (hurt || (!calm && TownLifeSystem.IsAlert))
 				SteerToShelter(npc, hurt);
 
-			ApplySpacing(npc);
+			if (!calm && TownLifeSystem.IsAlert)
+				ApplySpacing(npc);
 		}
 
 		private static void SteerToShelter(NPC npc, bool hurt)
@@ -64,7 +71,24 @@ namespace Hysteria.Common.Ambient
 			}
 
 			Vector2 shelter = TownLifeSystem.ShelterFor(npc);
+			// Never steer unlimited distance or across floors/hazards:
+			// far or vertically separated shelter is vanilla's problem.
+			if (Vector2.Distance(shelter, npc.Center) > 80f * 16f)
+				return;
+			if (Math.Abs(shelter.Y - npc.Center.Y) > 20f * 16f)
+				return;
 			float dx = shelter.X - npc.Center.X;
+			// Hazard ahead (lava / solid wall at body height): stop.
+			int aheadX = (int)((npc.Center.X + Math.Sign(dx) * 20f) / 16f);
+			int feetY = (int)((npc.Center.Y + npc.height / 2f - 4f) / 16f);
+			if (aheadX >= 0 && aheadX < Main.maxTilesX &&
+				feetY >= 0 && feetY < Main.maxTilesY)
+			{
+				Tile ahead = Main.tile[aheadX, feetY];
+				if (ahead != null && ahead.LiquidAmount > 0 &&
+					ahead.LiquidType == LiquidID.Lava)
+					return;
+			}
 			if (Math.Abs(dx) < ShelterDeadzone && TownLifeSystem.IsIndoors(npc))
 				return;
 
@@ -82,6 +106,11 @@ namespace Hysteria.Common.Ambient
 
 		private static void ApplySpacing(NPC npc)
 		{
+			// Pets and airborne NPCs are never spacing-pushed, and
+			// nobody gets pushed off a platform/skybase edge.
+			if (npc.type == NPCID.TownCat || npc.type == NPCID.TownDog ||
+				npc.type == NPCID.TownBunny || !npc.collideY)
+				return;
 			// Gentle separation from the nearest other town NPC so a
 			// sheltering crowd spreads across the room instead of
 			// stacking into one sprite. Nearest only, capped, cheap.
@@ -104,7 +133,19 @@ namespace Hysteria.Common.Ambient
 			}
 
 			if (pushX != 0f)
+			{
+				int aheadX = (int)((npc.Center.X + Math.Sign(pushX) * 24f) / 16f);
+				int belowY = (int)((npc.Center.Y + npc.height / 2f + 8f) / 16f);
+				if (aheadX < 0 || aheadX >= Main.maxTilesX ||
+					belowY < 0 || belowY >= Main.maxTilesY)
+					return;
+				Tile below = Main.tile[aheadX, belowY];
+				if (below == null || !below.HasTile ||
+					(!Main.tileSolid[below.TileType] &&
+					 !Main.tileSolidTop[below.TileType]))
+					return; // edge: no push
 				npc.velocity.X = MathHelper.Clamp(npc.velocity.X + pushX, -2.6f, 2.6f);
+			}
 		}
 	}
 }

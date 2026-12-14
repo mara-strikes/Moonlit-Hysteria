@@ -1,12 +1,15 @@
 using System;
 using Hysteria.Common.Ledger;
 using Microsoft.Xna.Framework;
+using Hysteria.Common.Systems;
 using Terraria;
 using Terraria.Chat;
 using Terraria.DataStructures;
 using Terraria.ID;
 using Terraria.Localization;
 using Terraria.ModLoader;
+using Terraria.ModLoader.IO;
+using Hysteria.Common.Config;
 
 namespace Hysteria.Common.Features
 {
@@ -29,11 +32,34 @@ namespace Hysteria.Common.Features
 		private int tickTimer;
 		private bool collectedTonight;
 		private int lastGiftDay = -100;
+		private int giftRolledDay = -100;
+		private const long MinTributeCopper = 5000; // 50 silver
 
 		// How close to the town anchor dropped coins count as tribute.
 		// Generous, because nonsense layouts are towns too.
 		private const float BeaconRadiusPixels = 60f * 16f;
 		private const int GiftMinGapDays = 3;
+
+		public override void ClearWorld()
+		{
+			collectedTonight = false;
+			lastGiftDay = -100;
+			giftRolledDay = -100;
+		}
+
+		public override void SaveWorldData(TagCompound tag)
+		{
+			tag["collectedTonight"] = collectedTonight;
+			tag["lastGiftDay"] = lastGiftDay;
+			tag["giftRolledDay"] = giftRolledDay;
+		}
+
+		public override void LoadWorldData(TagCompound tag)
+		{
+			collectedTonight = tag.GetBool("collectedTonight");
+			lastGiftDay = tag.ContainsKey("lastGiftDay") ? tag.GetInt("lastGiftDay") : -100;
+			giftRolledDay = tag.ContainsKey("giftRolledDay") ? tag.GetInt("giftRolledDay") : -100;
+		}
 
 		public override void PostUpdateWorld()
 		{
@@ -63,6 +89,10 @@ namespace Hysteria.Common.Features
 		// exists to receive the credit.
 		private bool CollectTribute()
 		{
+			var config = ModContent.GetInstance<HysteriaServerConfig>();
+			if (config == null || config.Level == HysteriaLevel.Calm
+				|| !Presets.Current.TributeEnabled)
+				return true;
 			Vector2 anchor = RaidSystem.TownAnchor();
 
 			// Resolve the donor first. All players dead: leave the
@@ -87,8 +117,17 @@ namespace Hysteria.Common.Features
 				stacks.Add(i);
 				totalCopper += value;
 			}
-			if (totalCopper <= 0 || stacks.Count == 0)
+			if (totalCopper < MinTributeCopper || stacks.Count == 0)
 				return true;
+
+			{
+				string key = donor.GetModPlayer<HysteriaPlayer>().PlayerKey;
+				float worst = 0f;
+				foreach (Faction f in Enum.GetValues(typeof(Faction)))
+					worst = Math.Max(worst, ThreatLedger.Instance.Of(f).GrudgeFor(key));
+				if (worst <= 0f)
+					return true; // nobody collects from a peaceful town
+			}
 
 			// Donor and offering both confirmed: now mutate, once.
 			foreach (int i in stacks)
@@ -129,7 +168,16 @@ namespace Hysteria.Common.Features
 			ThreatLedger ledger = ThreatLedger.Instance;
 			if (ledger.DayCount - lastGiftDay < GiftMinGapDays)
 				return;
+			if (giftRolledDay == ledger.DayCount)
+				return; // one roll per dawn, not per second
+			giftRolledDay = ledger.DayCount;
+			// No gift the dawn after a raid night: quiet-truce
+			// texture, not loot stacked on a defence payout.
+			foreach (FactionMemory mem in ledger.Factions.Values)
+				if (mem.LastRaidDay >= ledger.DayCount - 1)
+					return;
 
+			var truceFactions = new System.Collections.Generic.List<Faction>();
 			foreach (Faction faction in Enum.GetValues(typeof(Faction)))
 			{
 				FactionMemory mem = ledger.Of(faction);
@@ -146,17 +194,19 @@ namespace Hysteria.Common.Features
 				}
 				if (!anyonePresent || !everyoneAtTruce)
 					continue;
-				if (Main.rand.NextFloat() > 0.35f)
-					continue;
-
-				lastGiftDay = ledger.DayCount;
-				Vector2 pos = RaidSystem.TownAnchor()
-					+ new Vector2(Main.rand.Next(-240, 241), -48f);
-				(int type, int stack) = GiftFor(faction);
-				Item.NewItem(new EntitySource_Misc("HysteriaTruceGift"), pos, type, stack);
-				Announce("Something was left at the edge of town. A gift, apparently.");
-				return; // one gift per dawn, from one faction
+				truceFactions.Add(faction);
 			}
+
+			// One roll total, however many factions are at truce.
+			if (truceFactions.Count == 0 || Main.rand.NextFloat() > 0.35f)
+				return;
+			Faction giver = truceFactions[Main.rand.Next(truceFactions.Count)];
+			lastGiftDay = ledger.DayCount;
+			Vector2 pos = RaidSystem.TownAnchor()
+				+ new Vector2(Main.rand.Next(-240, 241), -48f);
+			(int type, int stack) = GiftFor(giver);
+			Item.NewItem(new EntitySource_Misc("HysteriaTruceGift"), pos, type, stack);
+			Announce("Something was left at the edge of town. A gift, apparently.");
 		}
 
 		// Faction-flavoured, modest, era-safe. Weird beats valuable:
@@ -199,6 +249,8 @@ namespace Hysteria.Common.Features
 				if (player == null || !player.active || player.dead)
 					continue;
 				float dist = Vector2.Distance(player.Center, anchor);
+				if (dist > BeaconRadiusPixels)
+					continue;
 				if (dist < bestDist)
 				{
 					bestDist = dist;
@@ -208,13 +260,7 @@ namespace Hysteria.Common.Features
 			return best;
 		}
 
-		internal static void Announce(string line)
-		{
-			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYST-ANNOUNCE] " + line);
-			if (Main.netMode == NetmodeID.SinglePlayer)
-				Main.NewText(line, 255, 220, 160);
-			else if (Main.netMode == NetmodeID.Server)
-				ChatHelper.BroadcastChatMessage(NetworkText.FromLiteral(line), new Color(255, 220, 160));
-		}
+		internal static void Announce(string line) =>
+			Announcer.Announce(line, new Color(255, 220, 160));
 	}
 }

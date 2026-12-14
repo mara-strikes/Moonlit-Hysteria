@@ -100,8 +100,49 @@ namespace Hysteria.Common.NPCs
 			NPCID.DD2LightningBugT3, NPCID.DD2OgreT2, NPCID.DD2OgreT3,
 			NPCID.DD2Betsy,
 			NPCID.LunarTowerSolar, NPCID.LunarTowerVortex,
-			NPCID.LunarTowerNebula, NPCID.LunarTowerStardust
+			NPCID.LunarTowerNebula, NPCID.LunarTowerStardust,
+			// Pumpkin / Frost Moon
+			NPCID.Pumpking, NPCID.MourningWood, NPCID.SantaNK1,
+			NPCID.Everscream, NPCID.IceQueen, NPCID.PresentMimic,
+			NPCID.Flocko, NPCID.ZombieElf, NPCID.GingerbreadMan,
+			NPCID.ElfArcher, NPCID.Scarecrow2, NPCID.Scarecrow3,
+			NPCID.Scarecrow4, NPCID.Scarecrow5, NPCID.Scarecrow6,
+			NPCID.Scarecrow7, NPCID.Scarecrow8, NPCID.Scarecrow9,
+			NPCID.Scarecrow10,
+			// Lunar pillar minions
+			NPCID.SolarCorite, NPCID.SolarSroller, NPCID.SolarSolenian,
+			NPCID.SolarDrakomire, NPCID.SolarDrakomireRider,
+			NPCID.SolarCrawltipedeHead, NPCID.SolarCrawltipedeBody,
+			NPCID.SolarCrawltipedeTail,
+			NPCID.VortexHornet, NPCID.VortexHornetQueen, NPCID.VortexLarva,
+			NPCID.VortexRifleman, NPCID.VortexSoldier,
+			NPCID.NebulaBeast, NPCID.NebulaBrain, NPCID.NebulaHeadcrab,
+			NPCID.NebulaSoldier,
+			NPCID.StardustCellBig, NPCID.StardustCellSmall,
+			NPCID.StardustJellyfishBig, NPCID.StardustJellyfishSmall,
+			NPCID.StardustSoldier, NPCID.StardustSpiderBig,
+			NPCID.StardustSpiderSmall, NPCID.StardustWormHead,
+			NPCID.StardustWormBody, NPCID.StardustWormTail
 		};
+
+		private static readonly HashSet<int> RangedTypes = new HashSet<int>
+		{
+			NPCID.SkeletonArcher, NPCID.GoblinArcher, NPCID.ElfArcher,
+			NPCID.PirateDeadeye, NPCID.PirateCrossbower,
+			NPCID.SkeletonSniper, NPCID.TacticalSkeleton,
+			NPCID.SkeletonCommando, NPCID.MartianOfficer,
+			NPCID.VortexRifleman, NPCID.NebulaSoldier,
+			NPCID.DD2JavelinstT1, NPCID.DD2JavelinstT2, NPCID.DD2JavelinstT3,
+			NPCID.SpikedIceSlime, NPCID.SpikedJungleSlime,
+			NPCID.DesertLamiaLight, NPCID.DesertLamiaDark
+		};
+
+		// Context backstop for event families identity lists miss
+		// (moon events, DD2, lunar apocalypse).
+		public static bool EventActive() =>
+			Main.invasionType > 0 || Main.bloodMoon || Main.eclipse ||
+			Main.pumpkinMoon || Main.snowMoon ||
+			Terraria.GameContent.Events.DD2Event.Ongoing;
 
 		// Called from the Mod.Call handler (another chunk) when a mod
 		// author registers explicit traits for their enemy. Observed
@@ -122,13 +163,23 @@ namespace Hysteria.Common.NPCs
 		{
 			if (Cache.TryGetValue(npc.type, out EnemyTraits cached))
 			{
-				// Instance flags can differ from the type default
-				// (e.g. a boss flag set by another mod). Patch cheaply.
+				// Instance flags differ from the type default and
+				// must not freeze from the first instance seen:
+				// segments, critters, boss/friendly flips, and
+				// scaled life all patch per instance.
 				cached.IsBoss = npc.boss;
 				cached.IsFriendly = npc.friendly;
 				cached.IsTown = npc.townNPC;
-				if (cached.IsBoss || cached.IsFriendly || cached.IsTown)
+				cached.IsCritter = npc.catchItem != 0;
+				cached.IsSegment = npc.realLife >= 0;
+				if (npc.lifeMax > 0)
+					cached.LifeMax = npc.lifeMax;
+				cached.Damage = npc.damage;
+				if (cached.IsBoss || cached.IsFriendly || cached.IsTown ||
+					cached.IsCritter)
 					cached.Handling = Handling.Exempt;
+				else if (cached.IsSegment || cached.IsEventEnemy)
+					cached.Handling = Handling.AmbientOnly;
 				return cached;
 			}
 
@@ -147,10 +198,23 @@ namespace Hysteria.Common.NPCs
 				reg.IsBoss = npc.boss;
 				reg.IsFriendly = npc.friendly;
 				reg.IsTown = npc.townNPC;
+				reg.IsCritter = npc.catchItem != 0;
+				reg.IsSegment = npc.realLife >= 0;
+				reg.IsEventEnemy = EventTypes.Contains(npc.type);
 				reg.IsModded = isModded;
 				reg.SourceMod = sourceMod;
-				if (reg.IsBoss || reg.IsFriendly || reg.IsTown)
+				// Registration carries intent, not stats: fill every
+				// zero field from the observed instance, or a
+				// registered enemy reads LifeMax 0 and tiers Dumb.
+				if (reg.LifeMax <= 0) reg.LifeMax = npc.lifeMax;
+				if (reg.Damage <= 0) reg.Damage = npc.damage;
+				if (reg.Defense == 0) reg.Defense = npc.defense;
+				if (reg.SizeTiles <= 0f)
+					reg.SizeTiles = Math.Max(npc.width, npc.height) / 16f;
+				if (reg.IsBoss || reg.IsFriendly || reg.IsTown || reg.IsCritter)
 					reg.Handling = Handling.Exempt;
+				else if (reg.IsSegment || reg.IsEventEnemy)
+					reg.Handling = Handling.AmbientOnly;
 				return reg;
 			}
 
@@ -198,6 +262,11 @@ namespace Hysteria.Common.NPCs
 				t.Attack = AttackStyle.Passive;
 			else if (npc.aiStyle == 9)
 				t.Attack = AttackStyle.Caster;
+			else if (RangedTypes.Contains(npc.type))
+				// Archers/gunners ride the fighter aiStyle but shoot;
+				// without this they close to contact like idiots.
+				// Modded ranged enemies register via Mod.Call.
+				t.Attack = AttackStyle.Ranged;
 			else if (npc.aiStyle == 3)
 				t.Attack = AttackStyle.Contact;
 

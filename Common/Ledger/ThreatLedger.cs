@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Hysteria.Common.Systems;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.ID;
@@ -36,13 +37,6 @@ namespace Hysteria.Common.Ledger
 		PostMoonLord
 	}
 
-	public enum EntryArc
-	{
-		West,
-		East,
-		Above,
-		Below
-	}
 
 	// One remembered leader per faction. Nemesis-lite: a name, a grudge,
 	// a scar count. No captain hierarchy, no immunities.
@@ -165,7 +159,7 @@ namespace Hysteria.Common.Ledger
 				DiedToMagic = tag.GetFloat("dMagic"),
 				DiedToSummon = tag.GetFloat("dSummon"),
 				DiedToEnvironment = tag.GetFloat("dEnv"),
-				LastRaidDay = tag.GetInt("lastRaidDay"),
+				LastRaidDay = tag.ContainsKey("lastRaidDay") ? tag.GetInt("lastRaidDay") : -100,
 				ProbesWipedInARow = tag.GetInt("probesWiped"),
 				Leader = LeaderRecord.Load(tag.GetCompound("leader"))
 			};
@@ -175,7 +169,8 @@ namespace Hysteria.Common.Ledger
 			var gk = tag.GetList<string>("grudgeKeys");
 			var gv = tag.GetList<float>("grudgeVals");
 			for (int i = 0; i < Math.Min(gk.Count, gv.Count); i++)
-				mem.Grudge[gk[i]] = gv[i];
+				if (!string.IsNullOrEmpty(gk[i]))
+					mem.Grudge[gk[i]] = gv[i];
 			var tk = tag.GetList<string>("truceKeys");
 			var tv = tag.GetList<float>("truceVals");
 			for (int i = 0; i < Math.Min(tk.Count, tv.Count); i++)
@@ -193,9 +188,12 @@ namespace Hysteria.Common.Ledger
 		public Dictionary<Faction, FactionMemory> Factions { get; private set; }
 			= new Dictionary<Faction, FactionMemory>();
 
-		// Attention: how loud the world has been lately. Shared, decays,
-		// peaceful building lowers it. See SPEC.md core loop.
-		public float Attention { get; private set; }
+		// Attention: how loud the world has been lately. ONE economy,
+		// owned by DirectorSystem (town presence, decay, probe gate);
+		// the ledger reads and feeds the same meter so the raid gate
+		// can never starve on a separate, unfed value. Director scale:
+		// cap 40 pre-hardmode, 100 hardmode.
+		public float Attention => Systems.DirectorSystem.Attention;
 
 		public int DayCount { get; private set; }
 		private bool wasDayTime = true;
@@ -207,7 +205,6 @@ namespace Hysteria.Common.Ledger
 			Factions = new Dictionary<Faction, FactionMemory>();
 			foreach (Faction f in Enum.GetValues(typeof(Faction)))
 				Factions[f] = new FactionMemory();
-			Attention = 0f;
 			DayCount = 0;
 		}
 
@@ -225,7 +222,6 @@ namespace Hysteria.Common.Ledger
 		public override void OnWorldUnload()
 		{
 			Factions = new Dictionary<Faction, FactionMemory>();
-			Attention = 0f;
 		}
 
 		public FactionMemory Of(Faction faction)
@@ -251,7 +247,7 @@ namespace Hysteria.Common.Ledger
 
 		public void AddAttention(float amount, float playerWeight = 1f)
 		{
-			Attention = MathHelper.Clamp(Attention + amount * playerWeight, 0f, 200f);
+			Systems.DirectorSystem.AddAttention(amount * playerWeight);
 		}
 
 		// A kill feeds grudge against the killer and teaches the faction
@@ -259,6 +255,13 @@ namespace Hysteria.Common.Ledger
 		public void RecordKill(Faction faction, string playerKey, DamageClass damageClass, bool environmental)
 		{
 			FactionMemory mem = Of(faction);
+			// Environmental kills have no player: composition only,
+			// never a Grudge[""] entry that decays and saves forever.
+			if (string.IsNullOrEmpty(playerKey))
+			{
+				if (environmental) mem.DiedToEnvironment += 1f;
+				return;
+			}
 			float grudgeGain = 1.5f;
 			if (mem.IsAtTruce(playerKey))
 			{
@@ -280,7 +283,7 @@ namespace Hysteria.Common.Ledger
 		// log-scaled so a rich player cannot buy peace in one dump.
 		public void OfferTribute(Faction faction, string playerKey, long coinValueCopper)
 		{
-			if (coinValueCopper <= 0) return;
+			if (coinValueCopper <= 0 || string.IsNullOrEmpty(playerKey)) return;
 			FactionMemory mem = Of(faction);
 			float gain = (float)(Math.Log10(1 + coinValueCopper) * 8.0);
 			mem.TruceProgress[playerKey] = Math.Min(150f, mem.TruceFor(playerKey) + gain);
@@ -289,6 +292,7 @@ namespace Hysteria.Common.Ledger
 
 		public void RecordSparedScout(Faction faction, string playerKey)
 		{
+			if (string.IsNullOrEmpty(playerKey)) return;
 			FactionMemory mem = Of(faction);
 			mem.TruceProgress[playerKey] = Math.Min(150f, mem.TruceFor(playerKey) + 6f);
 		}
@@ -336,7 +340,7 @@ namespace Hysteria.Common.Ledger
 		}
 
 		private static float ClampShift(float shift) =>
-			MathHelper.Clamp(shift, -0.4f, 0.4f);
+			MathHelper.Clamp(shift * Features.Presets.Current.AdaptationSpeed, -0.4f, 0.4f);
 
 		// The arc they have died on least, with a little randomness so
 		// the player cannot just wall one side forever. Below only
@@ -434,9 +438,11 @@ namespace Hysteria.Common.Ledger
 		// The trait classifier chunk owns the general case. This table
 		// only places well-known vanilla enemies; everything else is
 		// Wilds until the classifier says otherwise.
-		public static Faction FactionForNPC(NPC npc)
+		public static Faction FactionForNPC(NPC npc) => FactionForType(npc.type);
+
+		public static Faction FactionForType(int npcType)
 		{
-			switch (npc.type)
+			switch (npcType)
 			{
 				case NPCID.EaterofSouls:
 				case NPCID.CorruptSlime:
@@ -507,14 +513,13 @@ namespace Hysteria.Common.Ledger
 				DayCount++;
 				foreach (FactionMemory mem in Factions.Values)
 					mem.DecayDay();
-				Attention = Math.Max(0f, Attention * 0.85f - 2f);
 			}
 			wasDayTime = Main.dayTime;
 		}
 
 		public override void SaveWorldData(TagCompound tag)
 		{
-			tag["attention"] = Attention;
+			// Attention itself is saved by DirectorSystem (one economy).
 			tag["dayCount"] = DayCount;
 			foreach (var pair in Factions)
 				tag["faction_" + pair.Key] = pair.Value.Save();
@@ -524,7 +529,12 @@ namespace Hysteria.Common.Ledger
 		{
 			if (Factions == null)
 				Factions = new Dictionary<Faction, FactionMemory>();
-			Attention = tag.GetFloat("attention");
+			// Legacy saves carried a separate ledger attention on a
+			// 0..200 scale. Seed the unified meter from it once if the
+			// director has nothing yet, scaled onto director range.
+			float legacy = tag.GetFloat("attention");
+			if (legacy > 0f && Systems.DirectorSystem.Attention <= 0f)
+				Systems.DirectorSystem.AddAttention(legacy * 0.2f);
 			DayCount = tag.GetInt("dayCount");
 			foreach (Faction f in Enum.GetValues(typeof(Faction)))
 			{
@@ -544,7 +554,8 @@ namespace Hysteria.Common.Ledger
 
 		public override void NetReceive(System.IO.BinaryReader reader)
 		{
-			Attention = reader.ReadSingle();
+			// Display value only; DirectorSystem sync is authoritative.
+			reader.ReadSingle();
 			DayCount = reader.ReadInt32();
 		}
 	}

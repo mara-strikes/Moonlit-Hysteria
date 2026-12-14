@@ -1,5 +1,7 @@
 using System;
 using Hysteria.Common.Config;
+using Hysteria.Common.Features;
+using Hysteria.Common.Ledger;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.ID;
@@ -85,7 +87,7 @@ namespace Hysteria.Common.NPCs
 			float era = !Main.hardMode ? 0.5f
 				: NPC.downedMoonlord ? 1.25f
 				: 1.0f;
-			return level * era;
+			return level * era * Presets.Current.FleeChanceMultiplier;
 		}
 	}
 
@@ -103,6 +105,9 @@ namespace Hysteria.Common.NPCs
 		private int fleeUntilTick;
 		private int fleeCooldownUntilTick;
 		private int lastAttacker = -1;  // player index, for flee direction
+		private string lastAttackerKey = "";
+		private int lastAttackerTick;
+		private int rolledEpisode = -1; // one morale roll per wound episode
 
 		// Director marks. Scouts/leaders are existing enemies given a job;
 		// marking one is the only way an ambient-class enemy may flee.
@@ -122,8 +127,12 @@ namespace Hysteria.Common.NPCs
 		{
 			var morale = npc.GetGlobalNPC<MoraleGlobalNPC>();
 			EnemyTraits traits = TraitClassifier.Classify(npc);
-			if (traits.NeverFlees && !morale.IsScout && !morale.IsLeader)
+			bool marked = morale.IsScout || morale.IsLeader;
+			if ((traits.Handling != Handling.MayFlee && !marked) ||
+				traits.IsSegment || traits.IsEventEnemy || traits.IsBoss)
 				return;
+			if (MoraleSystem.FleeChanceMultiplier() <= 0f)
+				return; // Calm means calm, marked or not
 			morale.StartFleeing(npc, awayFrom);
 		}
 
@@ -150,6 +159,9 @@ namespace Hysteria.Common.NPCs
 			}
 			recentDamage += damageDone;
 			lastAttacker = attacker;
+			lastAttackerTick = now;
+			lastAttackerKey = attacker >= 0 && attacker < Main.maxPlayers
+				? Main.player[attacker]?.name ?? "" : "";
 		}
 
 		public override void OnKill(NPC npc)
@@ -168,7 +180,14 @@ namespace Hysteria.Common.NPCs
 					continue;
 				if (Vector2.DistanceSquared(other.Center, npc.Center) > 800f * 800f)
 					continue;
+				EnemyTraits otherTraits = TraitClassifier.Classify(other);
 				var morale = other.GetGlobalNPC<MoraleGlobalNPC>();
+				if (otherTraits.Handling != Handling.MayFlee &&
+					!morale.IsScout && !morale.IsLeader)
+					continue;
+				if (ThreatLedger.FactionForNPC(other) !=
+					ThreatLedger.FactionForNPC(npc))
+					continue;
 				if (now - morale.allyDeathTick > 60 * 8)
 				{
 					morale.allyDeathsNearby = 0;
@@ -185,19 +204,23 @@ namespace Hysteria.Common.NPCs
 
 			int now = (int)Main.GameUpdateCount;
 
-			// Fleeing: keep the bias pointed away from the threat, end
-			// on the chase cap. After that it turns and fights or the
-			// director despawns it cleanly; we do not chase forever.
+			// Expiry first: IsFleeing is already false at the cap, so
+			// checking it first made cooldown unreachable and flee
+			// could re-trigger forever.
+			if (fleeUntilTick != 0 && now >= fleeUntilTick)
+			{
+				fleeUntilTick = 0;
+				SteerGlobalNPC.ClearSteer(npc);
+				fleeCooldownUntilTick = now + FleeCooldownTicks;
+				allyDeathsNearby = 0;
+				recentDamage = 0;
+				return;
+			}
 			if (IsFleeing)
 			{
 				Vector2 threat = ThreatPosition(npc);
 				SteerGlobalNPC.SetSteer(npc, SteerMode.BiasAway, threat,
-					SteerGlobalNPC.MaxWeight, 30);
-				if (now >= fleeUntilTick)
-				{
-					SteerGlobalNPC.ClearSteer(npc);
-					fleeCooldownUntilTick = now + FleeCooldownTicks;
-				}
+					SteerGlobalNPC.MaxWeight, 30, 0f, SteerPriority.Critical);
 				return;
 			}
 
@@ -205,16 +228,25 @@ namespace Hysteria.Common.NPCs
 			if ((now + npc.whoAmI) % 30 != 0)
 				return;
 
+			// Ally deaths and burst damage decay; neither is a
+			// permanent flee licence.
+			if (now - allyDeathTick > 60 * 8)
+				allyDeathsNearby = 0;
+			if (now - recentDamageTick > 60 * 6)
+				recentDamage = 0;
+
 			EnemyTraits traits = TraitClassifier.Classify(npc);
 			bool marked = IsScout || IsLeader;
-			if (traits.NeverFlees && !marked)
+			// Steerable is not MayFlee: slimes/bats/eyes never flee.
+			if ((traits.Handling != Handling.MayFlee && !marked) ||
+				traits.IsSegment || traits.IsEventEnemy || traits.IsBoss)
 				return;
 			if (now < fleeCooldownUntilTick)
 				return;
 
 			float mult = MoraleSystem.FleeChanceMultiplier();
-			if (mult <= 0f && !marked)
-				return;
+			if (mult <= 0f)
+				return; // Calm: no marked bypass
 
 			// AFK farm friendly: ambient morale is suppressed near an
 			// idle player. Marked scouts/leaders are raid context, not
@@ -224,14 +256,18 @@ namespace Hysteria.Common.NPCs
 
 			// Event backstop: during invasions/blood moon/eclipse,
 			// unmarked enemies never flee even if classification missed.
-			if (!marked && (Main.invasionType > 0 || Main.bloodMoon || Main.eclipse))
+			if (Main.invasionType > 0 || Main.bloodMoon || Main.eclipse ||
+				Main.pumpkinMoon || Main.snowMoon)
 				return;
 
 			float hpFrac = npc.lifeMax > 0 ? (float)npc.life / npc.lifeMax : 1f;
 
 			// Wounded tiers: hobbled, still fighting. Speed is nudged
 			// via steering authority, not by rewriting stats.
-			if (hpFrac > 0.25f && allyDeathsNearby < 3)
+			if (hpFrac > 0.5f && allyDeathsNearby < 2)
+				rolledEpisode = -1; // recovered: next mauling is new
+			if (hpFrac > 0.25f && allyDeathsNearby < 3 &&
+				!(IsScout && hpFrac < 0.60f) && !(IsLeader && hpFrac < 0.35f))
 				return;
 
 			float chance = 0f;
@@ -246,20 +282,30 @@ namespace Hysteria.Common.NPCs
 			if (IsScout && hpFrac < 0.60f)
 				chance += 0.50f; // scouts run; that is the job
 
-			chance *= marked ? Math.Max(mult, 0.7f) : mult;
+			if (npc.lifeMax > 0 && recentDamage > npc.lifeMax * 0.25f)
+				chance += 0.15f; // just got mauled, not just wounded
+			chance *= mult;
 			if (chance <= 0f)
 				return;
 
-			if (Main.rand.NextFloat() < chance)
+			// One roll per episode, not every 30 ticks compounding
+			// to certainty. A worse episode (more ally deaths, or
+			// crossing into critical HP) earns a fresh roll.
+			int episode = allyDeathsNearby * 10 + (hpFrac < 0.15f ? 2 : hpFrac < 0.25f ? 1 : 0);
+			if (episode == rolledEpisode)
+				return;
+			rolledEpisode = episode;
+			if (Main.rand.NextFloat() < Math.Min(chance, 0.85f))
 				StartFleeing(npc, ThreatPosition(npc));
 		}
 
 		private Vector2 ThreatPosition(NPC npc)
 		{
-			if (lastAttacker >= 0 && lastAttacker < Main.maxPlayers)
+			if (lastAttacker >= 0 && lastAttacker < Main.maxPlayers &&
+				(int)Main.GameUpdateCount - lastAttackerTick < 60 * 10)
 			{
 				Player p = Main.player[lastAttacker];
-				if (p != null && p.active && !p.dead)
+				if (p != null && p.active && !p.dead && p.name == lastAttackerKey)
 					return p.Center;
 			}
 			int target = npc.target;
@@ -277,7 +323,7 @@ namespace Hysteria.Common.NPCs
 			int now = (int)Main.GameUpdateCount;
 			fleeUntilTick = now + ChaseCapTicks;
 			SteerGlobalNPC.SetSteer(npc, SteerMode.BiasAway, awayFrom,
-				SteerGlobalNPC.MaxWeight, ChaseCapTicks);
+				SteerGlobalNPC.MaxWeight, ChaseCapTicks, 0f, SteerPriority.Critical);
 			npc.netUpdate = true;
 		}
 	}

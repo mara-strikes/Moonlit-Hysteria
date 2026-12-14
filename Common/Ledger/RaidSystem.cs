@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Hysteria.Common.Config;
 using Microsoft.Xna.Framework;
+using Hysteria.Common.Systems;
 using Terraria;
 using Terraria.Chat;
 using Terraria.DataStructures;
@@ -38,6 +39,17 @@ namespace Hysteria.Common.Ledger
 		private bool raidActive;
 		private bool retreating;
 		private bool leaderEscapedPending;
+		private bool wasDayTime = true;
+		private bool boughtOff;
+
+		// Authoritative raid lifecycle for observer systems. Polling
+		// for zero raid NPCs false-fires in wave gaps and buy-off
+		// despawn windows; raid id + active flag do not.
+		public static bool IsRaidActive { get; private set; }
+		public static int RaidId { get; private set; }
+		public static int LastSpawned { get; private set; }
+		public static int LastKilled { get; private set; }
+		public static bool LastBoughtOff { get; private set; }
 
 		private static readonly string[] LeaderNames = {
 			"Ghorza", "Marn", "Skell", "Vess", "Torga", "Hask",
@@ -123,6 +135,8 @@ namespace Hysteria.Common.Ledger
 			raidActive = false;
 			retreating = false;
 			leaderEscapedPending = false;
+			boughtOff = false;
+			IsRaidActive = false;
 		}
 
 		// LoadWorldData has already restored the ledger by now, so
@@ -151,9 +165,23 @@ namespace Hysteria.Common.Ledger
 
 			var config = ModContent.GetInstance<HysteriaServerConfig>();
 			if (config == null || config.Level == HysteriaLevel.Calm)
+			{
+				// A schedule made before Calm must not launch stale
+				// when the level is raised again later.
+				scheduledFaction = null;
+				wasDayTime = Main.dayTime;
 				return;
+			}
 
 			ThreatLedger ledger = ThreatLedger.Instance;
+
+			// Dawn: any unlaunched schedule is stale (its night is
+			// over). Truce gifts are TributeBeaconSystem's dawn path.
+			if (Main.dayTime && !wasDayTime)
+			{
+				scheduledFaction = null;
+			}
+			wasDayTime = Main.dayTime;
 
 			// Dusk: decide tonight, telegraph it plainly. One night,
 			// one owner: blood moons, eclipses, invasions, and bosses
@@ -169,15 +197,16 @@ namespace Hysteria.Common.Ledger
 				}
 			}
 
-			// Nightfall: the scheduled raid arrives.
-			if (!Main.dayTime && Main.time < 3600 && scheduledFaction.HasValue && !raidActive)
+			// Nightfall: the scheduled raid arrives, or the schedule
+			// dies. It never launches a night late: if a raid is
+			// still active, the window has passed, an event owns
+			// the night, or the rest-gap no longer holds, cancel
+			// without consuming cooldown (lastRaidDay is only set
+			// in StartRaid) and without rewards.
+			if (scheduledFaction.HasValue && !Main.dayTime)
 			{
-				// Recheck exclusions at nightfall: a blood moon,
-				// eclipse, invasion, or boss that started after
-				// the dusk forecast owns the night. Cancel
-				// without consuming raid cooldown (lastRaidDay
-				// is only set in StartRaid) and without rewards.
-				if (NightExcluded())
+				if (Main.time >= 3600 || raidActive || NightExcluded()
+					|| ledger.DayCount - lastRaidDay < MinGap(config))
 					scheduledFaction = null;
 				else
 				{
@@ -190,6 +219,12 @@ namespace Hysteria.Common.Ledger
 				UpdateRaid(ledger);
 		}
 
+		private static int MinGap(HysteriaServerConfig config) => config.Level switch {
+			HysteriaLevel.Stirring => 4,
+			HysteriaLevel.Frenzy => 3,
+			_ => 2
+		};
+
 		private Faction? DecideTonight(HysteriaServerConfig config, ThreatLedger ledger)
 		{
 			if (NightExcluded())
@@ -200,19 +235,18 @@ namespace Hysteria.Common.Ledger
 			// DayCount increments once at dawn, so a gap of 2 is the
 			// minimum that guarantees one full clear night between
 			// raid nights at every level, Hysteria included.
-			int minGap = config.Level switch {
-				HysteriaLevel.Stirring => 4,
-				HysteriaLevel.Frenzy => 3,
-				_ => 2
-			};
+			int minGap = MinGap(config);
 			if (ledger.DayCount - lastRaidDay < minGap)
 				return null;
 
-			// Attention gates raids. Quiet worlds get quiet nights.
+			// Attention gates raids, on the unified director scale
+			// (cap 40 pre-hardmode). Thresholds sit above the probe
+			// thresholds (14/8/5) so scouts precede raids, and are
+			// reachable from town presence plus normal killing.
 			float threshold = config.Level switch {
-				HysteriaLevel.Stirring => 45f,
-				HysteriaLevel.Frenzy => 30f,
-				_ => 18f
+				HysteriaLevel.Stirring => 18f,
+				HysteriaLevel.Frenzy => 12f,
+				_ => 7f
 			};
 			if (ledger.Attention < threshold)
 				return null;
@@ -360,7 +394,7 @@ namespace Hysteria.Common.Ledger
 			FactionMemory mem = ledger.Of(faction);
 			float fearMult = 1f - Math.Min(0.4f, mem.Fear / 250f);
 
-			int budget = (int)(eraBase * levelMult * shareMult * capability * fearMult * Features.DefenceSystem.BudgetMultiplier);
+			int budget = (int)(eraBase * levelMult * shareMult * capability * fearMult * Features.DefenceSystem.BudgetMultiplier * Features.Presets.Current.RaidBudgetMultiplier);
 			return Math.Clamp(budget, 4, 90);
 		}
 
@@ -378,7 +412,10 @@ namespace Hysteria.Common.Ledger
 			squadKilled = 0;
 			retreating = false;
 			leaderEscapedPending = false;
+			boughtOff = false;
 			raidActive = true;
+			IsRaidActive = true;
+			RaidId++;
 			lastRaidDay = ledger.DayCount;
 			ledger.Of(faction).LastRaidDay = ledger.DayCount;
 
@@ -567,6 +604,10 @@ namespace Hysteria.Common.Ledger
 		private void EndRaid(ThreatLedger ledger)
 		{
 			raidActive = false;
+			IsRaidActive = false;
+			LastSpawned = squadSpawned;
+			LastKilled = squadKilled;
+			LastBoughtOff = boughtOff;
 			FactionMemory mem = ledger.Of(activeFaction);
 			// Escape is recorded explicitly at retreat despawn
 			// (NoteLeaderEscaped) because EndRaid only runs once
@@ -588,7 +629,7 @@ namespace Hysteria.Common.Ledger
 				float worstGrudge = 0f;
 				foreach (var pair in mem.Grudge)
 				{
-					if (pair.Value > worstGrudge)
+					if (!string.IsNullOrEmpty(pair.Key) && pair.Value > worstGrudge)
 					{
 						worstGrudge = pair.Value;
 						worst = pair.Key;
@@ -619,20 +660,16 @@ namespace Hysteria.Common.Ledger
 				Announce("The town held, and the raiders left some coin behind.");
 			}
 
-			ledger.AddAttention(-25f);
+			ledger.AddAttention(-6f);
 			squad.Clear();
 			leaderNpc = null;
 		}
 
 		private void MaybeLeaveGift(Faction faction)
 		{
-			// Truce has texture: occasionally there is something at the
-			// town edge in the morning, like a cat leaving a dead bird.
-			if (Main.rand.NextFloat() > 0.25f)
-				return;
-			Vector2 pos = TownAnchor() + new Vector2(Main.rand.Next(-200, 200), -40f);
-			Item.NewItem(new EntitySource_Misc("HysteriaTruceGift"), pos, ItemID.GoldCoin, Main.rand.Next(1, 4));
-			Announce("Something was left at the edge of town, apparently as a gift.");
+			// No gift here: TributeBeaconSystem's dawn gift is the
+			// single truce-gift path. Two independent rolls stacked
+			// into a near-guaranteed payout.
 		}
 
 		private string TelegraphLine(Faction faction, EntryArc arc, ThreatLedger ledger)
@@ -663,13 +700,21 @@ namespace Hysteria.Common.Ledger
 			return line;
 		}
 
-		internal static void Announce(string line)
+		internal static void Announce(string line) =>
+			Announcer.Announce(line, new Color(255, 220, 160));
+
+		internal void NoteBuyOff()
 		{
-			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYST-ANNOUNCE] " + line);
-			if (Main.netMode == NetmodeID.SinglePlayer)
-				Main.NewText(line, 255, 220, 160);
-			else if (Main.netMode == NetmodeID.Server)
-				ChatHelper.BroadcastChatMessage(NetworkText.FromLiteral(line), new Color(255, 220, 160));
+			if (!raidActive || boughtOff)
+				return;
+			boughtOff = true;
+			retreating = true;
+			wavesLeft = 0;
+			foreach (NPC npc in squad)
+			{
+				if (npc != null && npc.active && npc.GetGlobalNPC<RaidNPC>().IsRaid)
+					npc.GetGlobalNPC<RaidNPC>().Retreating = true;
+			}
 		}
 
 		internal void NoteSquadKill()
@@ -708,6 +753,7 @@ namespace Hysteria.Common.Ledger
 		private int stuckTicks;
 		private string lastHitterKey;
 		private DamageClass lastDamageClass;
+		private int lastHitTick = -100000;
 		private int retargetTimer;
 
 		public override bool CheckActive(NPC npc)
@@ -835,6 +881,7 @@ namespace Hysteria.Common.Ledger
 		{
 			lastHitterKey = player.name;
 			lastDamageClass = item.DamageType;
+			lastHitTick = (int)Main.GameUpdateCount;
 		}
 
 		public override void OnHitByProjectile(NPC npc, Projectile projectile, NPC.HitInfo hit, int damageDone)
@@ -846,6 +893,7 @@ namespace Hysteria.Common.Ledger
 				{
 					lastHitterKey = owner.name;
 					lastDamageClass = projectile.DamageType;
+					lastHitTick = (int)Main.GameUpdateCount;
 				}
 			}
 		}
@@ -854,17 +902,32 @@ namespace Hysteria.Common.Ledger
 		{
 			if (Main.netMode == NetmodeID.MultiplayerClient)
 				return;
-			if (npc.boss || npc.friendly || npc.townNPC || npc.lifeMax <= 5)
+			ThreatLedger ledger = ThreatLedger.Instance;
+			if (npc.boss)
+			{
+				// Boss kills are loud: the whole wilds hears about it.
+				ledger.AddAttention(12f);
+				return;
+			}
+			if (npc.friendly || npc.townNPC || npc.lifeMax <= 5)
 				return;
 
-			ThreatLedger ledger = ThreatLedger.Instance;
-			Faction faction = IsRaid ? Faction : ThreatLedger.FactionForNPC(npc);
-			bool environmental = lastHitterKey == null && npc.lavaWet;
+			Faction faction = IsRaid ? Faction : Features.ModCallApi.FactionFor(npc);
+			// Attribution expires: a tap minutes ago does not make a
+			// lava death your kill. Fresh hit (~10s) or environmental.
+			bool freshHit = lastHitterKey != null
+				&& (int)Main.GameUpdateCount - lastHitTick <= 600;
+			bool environmental = !freshHit && npc.lavaWet;
 
-			if (lastHitterKey != null || environmental)
+			if (freshHit)
 			{
-				ledger.RecordKill(faction, lastHitterKey ?? "", lastDamageClass, environmental);
+				ledger.RecordKill(faction, lastHitterKey, lastDamageClass, environmental: false);
 				ledger.AddAttention(IsRaid ? 0.4f : 0.15f);
+			}
+			else if (environmental)
+			{
+				ledger.RecordKill(faction, null, lastDamageClass, environmental: true);
+				ledger.AddAttention(0.15f);
 			}
 
 			if (IsRaid)

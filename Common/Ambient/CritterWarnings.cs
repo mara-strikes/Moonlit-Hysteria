@@ -31,6 +31,7 @@ namespace Hysteria.Common.Ambient
 		public override bool InstancePerEntity => true;
 
 		private int _freezeTicks;
+		private int _freezeCooldownUntilTick;
 
 		private enum CritterClass
 		{
@@ -109,19 +110,29 @@ namespace Hysteria.Common.Ambient
 			}
 			if ((Main.GameUpdateCount + (uint)npc.whoAmI) % 15 != 0)
 				return;
+			// Statue-spawned and penned critters are decor/farm,
+			// not a warning language. Never panic them out.
+			if (npc.SpawnedFromStatue || IsPenned(npc))
+				return;
+			// Sample before spending budget: calm critters are free.
+			if (!ThreatCache.TrySample(npc.Center, out Vector2 awayFromThreat, out float strength))
+				return;
 			if (!TrySpendBudget())
 				return;
-
-			if (!ThreatCache.TrySample(npc.Center, out Vector2 awayFromThreat, out float strength))
-				return; // calm: vanilla behaviour, zero touch
 
 			// Alert tier: stop and face the threat. This freeze is the
 			// tell players learn first.
 			if (strength < 0.45f)
 			{
+				// Freeze once, then a long cooldown: directionless
+				// nights must not freeze-loop critters all night.
+				if ((int)Main.GameUpdateCount < _freezeCooldownUntilTick)
+					return;
 				npc.direction = awayFromThreat.X > 0f ? -1 : 1;
 				npc.spriteDirection = npc.direction;
 				_freezeTicks = 20 + Main.rand.Next(20);
+				_freezeCooldownUntilTick =
+					(int)Main.GameUpdateCount + 60 * 12;
 				npc.velocity.X *= 0.5f;
 				return;
 			}
@@ -161,6 +172,25 @@ namespace Hysteria.Common.Ambient
 					break;
 			}
 		}
+
+		private static bool IsPenned(NPC npc)
+		{
+			int x = (int)(npc.Center.X / 16f);
+			int y = (int)(npc.Center.Y / 16f);
+			if (x <= 0 || y <= 0 || x >= Main.maxTilesX - 1 ||
+				y >= Main.maxTilesY - 1)
+				return false;
+			// Walled background plus solid on at least three sides
+			// reads as a pen/house, not open ground.
+			if (Main.tile[x, y].WallType == WallID.None)
+				return false;
+			int solid = 0;
+			if (Main.tile[x - 1, y].HasTile && Main.tileSolid[Main.tile[x - 1, y].TileType]) solid++;
+			if (Main.tile[x + 1, y].HasTile && Main.tileSolid[Main.tile[x + 1, y].TileType]) solid++;
+			if (Main.tile[x, y - 1].HasTile && Main.tileSolid[Main.tile[x, y - 1].TileType]) solid++;
+			if (Main.tile[x, y + 1].HasTile && Main.tileSolid[Main.tile[x, y + 1].TileType]) solid++;
+			return solid >= 3;
+		}
 	}
 
 	// Cached threat point, refreshed on a timer instead of per critter.
@@ -173,7 +203,8 @@ namespace Hysteria.Common.Ambient
 		private const float ThreatRadius = 75f * 16f; // 75 tiles
 		private const int RefreshInterval = 30;        // ticks
 
-		private static Vector2 _threatCenter;
+		private static readonly System.Collections.Generic.List<Vector2> _threatCenters =
+			new System.Collections.Generic.List<Vector2>();
 		private static bool _hasThreat;
 		private static bool _directionless; // blood moon / eclipse: no safe direction
 		private static Vector2 _externalCenter;
@@ -201,30 +232,43 @@ namespace Hysteria.Common.Ambient
 			if (!PerfSystem.AmbientDue(RefreshInterval))
 				return;
 
+			_threatCenters.Clear();
 			_hasThreat = false;
 			_directionless = Main.bloodMoon || Main.eclipse;
 
-			// Bosses and invasion/event NPCs are the signal. Ordinary
-			// wandering trash mobs deliberately do not count, or critters
-			// would bolt all night and players would learn to ignore them.
-			for (int i = 0; i < Main.maxNPCs; i++)
+			// Bosses first, then invasion hostiles nearest a player
+			// or town. First-hostile-anywhere gave critters a threat
+			// centre across the map. Capped list, sampled nearest.
+			for (int i = 0; i < Main.maxNPCs && _threatCenters.Count < 8; i++)
 			{
 				NPC npc = Main.npc[i];
-				if (!npc.active || npc.friendly || npc.townNPC)
-					continue;
-				bool isThreat = npc.boss || Main.invasionType > 0;
-				if (!isThreat)
-					continue;
-				_threatCenter = npc.Center;
-				_hasThreat = true;
-				break; // nearest-enough: first found is fine for a telegraph
+				if (npc.active && npc.boss && !npc.friendly)
+					_threatCenters.Add(npc.Center);
 			}
-
-			if (!_hasThreat && _externalTicks > 0)
+			if (Main.invasionType > 0)
 			{
-				_threatCenter = _externalCenter;
-				_hasThreat = true;
+				// Nearest invasion hostile to each active player.
+				for (int pi = 0; pi < Main.maxPlayers &&
+					_threatCenters.Count < 8; pi++)
+				{
+					Player player = Main.player[pi];
+					if (player == null || !player.active || player.dead)
+						continue;
+					NPC best = null;
+					float bestDist = float.MaxValue;
+					for (int i = 0; i < Main.maxNPCs; i++)
+					{
+						NPC npc = Main.npc[i];
+						if (!npc.active || npc.friendly || npc.townNPC || npc.boss)
+							continue;
+						float d = Vector2.DistanceSquared(npc.Center, player.Center);
+						if (d < bestDist) { bestDist = d; best = npc; }
+					}
+					if (best != null)
+						_threatCenters.Add(best.Center);
+				}
 			}
+			_hasThreat = _threatCenters.Count > 0;
 		}
 
 		/// <summary>
@@ -237,35 +281,63 @@ namespace Hysteria.Common.Ambient
 			awayFromThreat = Vector2.Zero;
 			strength = 0f;
 
-			if (_hasThreat)
+			// Nearest directional threat wins; external (probe/raid)
+			// is its own centre with its own strength scaling, not
+			// a no-op multiplier on someone else's.
+			Vector2 bestAway = Vector2.Zero;
+			float best = 0f;
+			for (int i = 0; i < _threatCenters.Count; i++)
 			{
-				Vector2 delta = position - _threatCenter;
+				Vector2 delta = position - _threatCenters[i];
 				float dist = delta.Length();
 				if (dist >= ThreatRadius)
-					return false;
-				strength = 1f - dist / ThreatRadius;
-				if (_externalTicks > 0)
-					strength = Math.Max(strength, _externalStrength * strength);
-				awayFromThreat = dist > 1f ? delta / dist : new Vector2(1f, 0f);
-				return strength > 0.05f;
+					continue;
+				float str = 1f - dist / ThreatRadius;
+				if (str > best)
+				{
+					best = str;
+					bestAway = dist > 1f ? delta / dist : new Vector2(1f, 0f);
+				}
+			}
+			if (_externalTicks > 0)
+			{
+				Vector2 delta = position - _externalCenter;
+				float dist = delta.Length();
+				if (dist < ThreatRadius)
+				{
+					float str = _externalStrength * (1f - dist / ThreatRadius);
+					// External strength also floors nearby strength:
+					// a raid at the town edge is panic-tier close in.
+					str = Math.Max(str, _externalStrength * 0.6f *
+						Math.Max(0f, 1f - dist / (ThreatRadius * 0.5f)));
+					if (str > best)
+					{
+						best = str;
+						bestAway = dist > 1f ? delta / dist : new Vector2(1f, 0f);
+					}
+				}
+			}
+			if (best > 0.05f)
+			{
+				strength = Math.Min(best, 1f);
+				awayFromThreat = bestAway;
+				return true;
 			}
 
 			if (_directionless)
 			{
-				// No direction to run: low, constant skittishness. Fireflies
-				// drop, ground critters freeze now and then. Strength stays
-				// in the alert tier so nothing panics all night.
+				// A far boss does not mask directionless skittishness.
 				strength = 0.3f;
 				awayFromThreat = new Vector2(position.X % 2f < 1f ? 1f : -1f, 0f);
 				return true;
 			}
-
 			return false;
 		}
 
 		public override void OnWorldUnload()
 		{
 			_hasThreat = false;
+			_threatCenters.Clear();
 			_directionless = false;
 			_externalTicks = 0;
 		}

@@ -164,6 +164,8 @@ namespace Hysteria.Common.Features
 
 		private static bool AddAttention(object[] args)
 		{
+			if (Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient)
+				return false;
 			if (args.Length < 2)
 				return false;
 			float amount;
@@ -173,12 +175,14 @@ namespace Hysteria.Common.Features
 			else return false;
 			// Clamped: another mod being loud is fine, another mod
 			// maxing the meter in one call is not.
-			ThreatLedger.Instance.AddAttention(Math.Clamp(amount, -20f, 20f));
+			ThreatLedger.Instance.AddAttention(Math.Clamp(amount, -5f, 5f));
 			return true;
 		}
 
 		private static bool ApplyPreset(object[] args)
 		{
+			if (Main.netMode == Terraria.ID.NetmodeID.MultiplayerClient)
+				return false;
 			if (args.Length < 2)
 				return false;
 			if (!TryParseEnum(args[1], out HysteriaPreset preset))
@@ -201,7 +205,7 @@ namespace Hysteria.Common.Features
 				return faction;
 			// Seed table needs an instance; without one, Wilds is
 			// the honest answer for a bare type id.
-			return Faction.Wilds;
+			return ThreatLedger.FactionForType(npcType);
 		}
 
 		private static bool TryParseEnum<T>(object value, out T result) where T : struct, Enum

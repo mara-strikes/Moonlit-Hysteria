@@ -3,6 +3,7 @@ using Hysteria.Common.Ambient;
 using Hysteria.Common.Config;
 using Hysteria.Common.Ledger;
 using Microsoft.Xna.Framework;
+using Hysteria.Common.Systems;
 using Terraria;
 using Terraria.Chat;
 using Terraria.ID;
@@ -32,13 +33,19 @@ namespace Hysteria.Common.Features
 		// when the world is already loud, never two close together.
 		private const int MinGapDays = 5;
 
-		public override void OnWorldLoad()
+		public const byte SyncPacketId = 0xD2;
+
+		public override void ClearWorld()
 		{
 			Active = false;
 			ForecastTonight = false;
 			decidedToday = false;
 			announcedForecast = false;
+			lastHollowDay = -100;
 		}
+
+		// LoadWorldData restores saved state; do not zero it here.
+		public override void OnWorldLoad() { }
 
 		public override void OnWorldUnload()
 		{
@@ -48,8 +55,14 @@ namespace Hysteria.Common.Features
 
 		public override void PostUpdateWorld()
 		{
+			// Clients render synced state; they never decide it.
+			// Previously client PostUpdateWorld overwrote the
+			// forecast to false every tick.
+			if (Main.netMode == NetmodeID.MultiplayerClient)
+				return;
 			var config = ModContent.GetInstance<HysteriaServerConfig>();
-			bool enabled = config != null && config.Level != HysteriaLevel.Calm;
+			bool enabled = config != null && config.Level != HysteriaLevel.Calm
+				&& Presets.Current.HollowHoursEnabled;
 
 			// Dawn ends it, whatever else is happening.
 			if (Main.dayTime)
@@ -62,27 +75,39 @@ namespace Hysteria.Common.Features
 					decidedToday = true;
 					announcedForecast = false;
 					ForecastTonight = enabled && DecideTonight(config);
+				Broadcast();
 				}
 				// Forecast flicker in the last stretch before dusk:
 				// lights stutter, critters get skittish, one plain line.
-				if (ForecastTonight && Main.time > 46000)
+				if (ForecastTonight && Main.time > 46000 &&
+					config.ForecastEnabled)
 					ForecastFlicker();
 				return;
 			}
 
 			decidedToday = false;
 
-			if (!ForecastTonight || Active)
+			if (Active)
+			{
+				// Alert/threat refresh for the whole night, not
+				// just the first 30 seconds.
+				TownLifeSystem.SetAlert(180);
+				ThreatCache.SetExternalThreat(RaidSystem.TownAnchor(), 1f, 180);
+				return;
+			}
+			if (!ForecastTonight)
 				return;
 			if (!enabled || NightOwnedBySomeoneElse())
 			{
 				ForecastTonight = false;
+				Broadcast();
 				return;
 			}
 
 			// Nightfall: it starts.
 			Active = true;
 			ForecastTonight = false;
+			Broadcast();
 			lastHollowDay = ThreatLedger.Instance.DayCount;
 			Announce("The air feels wrong tonight. Staying inside would not be a bad idea.");
 			TownLifeSystem.SetAlert(60 * 30);
@@ -107,7 +132,7 @@ namespace Hysteria.Common.Features
 				_ => 0.07f
 			};
 			// A loud world gets stranger nights. Capped, still rare.
-			chance += Math.Min(0.05f, ThreatLedger.Instance.Attention / 2000f);
+			chance += Math.Min(0.05f, ThreatLedger.Instance.Attention / 800f);
 			return Main.rand.NextFloat() < chance;
 		}
 
@@ -138,29 +163,49 @@ namespace Hysteria.Common.Features
 		private void EndHollowHour()
 		{
 			Active = false;
+			Broadcast();
 			// Surviving it settles the world a little. No loot pinata,
 			// no punishment either. Quiet is the reward.
 			if (Main.netMode != NetmodeID.MultiplayerClient)
-				ThreatLedger.Instance.AddAttention(-10f);
+				ThreatLedger.Instance.AddAttention(-3f);
 		}
 
-		internal static void Announce(string line)
-		{
-			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYST-ANNOUNCE] " + line);
-			if (Main.netMode == NetmodeID.SinglePlayer)
-				Main.NewText(line, 200, 190, 230);
-			else if (Main.netMode == NetmodeID.Server)
-				ChatHelper.BroadcastChatMessage(NetworkText.FromLiteral(line), new Color(200, 190, 230));
-		}
+		internal static void Announce(string line) =>
+			Announcer.Announce(line, new Color(200, 190, 230));
 
 		public override void SaveWorldData(TagCompound tag)
 		{
 			tag["lastHollowDay"] = lastHollowDay;
+			tag["active"] = Active;
+			tag["forecastTonight"] = ForecastTonight;
+			tag["decidedToday"] = decidedToday;
 		}
 
 		public override void LoadWorldData(TagCompound tag)
 		{
 			lastHollowDay = tag.ContainsKey("lastHollowDay") ? tag.GetInt("lastHollowDay") : -100;
+			Active = tag.GetBool("active");
+			ForecastTonight = tag.GetBool("forecastTonight");
+			decidedToday = tag.GetBool("decidedToday");
+		}
+
+		private static void Broadcast()
+		{
+			if (Main.netMode != NetmodeID.Server)
+				return;
+			ModPacket packet = ModContent.GetInstance<global::Hysteria.Hysteria>().GetPacket();
+			packet.Write(SyncPacketId);
+			packet.Write(Active);
+			packet.Write(ForecastTonight);
+			packet.Send();
+		}
+
+		internal static void HandleSyncPacket(System.IO.BinaryReader reader, int whoAmI)
+		{
+			if (Main.netMode != NetmodeID.MultiplayerClient)
+				return;
+			Active = reader.ReadBoolean();
+			ForecastTonight = reader.ReadBoolean();
 		}
 
 		public override void NetSend(System.IO.BinaryWriter writer)
@@ -232,7 +277,9 @@ namespace Hysteria.Common.Features
 			if (player == null || !player.active)
 				return;
 
-			if (HollowHoursSystem.ForecastTonight && Main.dayTime && Main.time > 46000)
+			var serverConfig = ModContent.GetInstance<HysteriaServerConfig>();
+			if (HollowHoursSystem.ForecastTonight && Main.dayTime && Main.time > 46000 &&
+				(serverConfig == null || serverConfig.ForecastEnabled))
 			{
 				// Lamps stutter. A soft light around the player
 				// breathing in and out sells it without a UI element.
