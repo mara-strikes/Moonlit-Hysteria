@@ -1,3 +1,4 @@
+using System;
 using System.IO;
 using Hysteria.Common.Config;
 using Microsoft.Xna.Framework;
@@ -76,7 +77,7 @@ namespace Hysteria.Common.Ledger
 		{
 			var config = ModContent.GetInstance<HysteriaClientConfig>();
 			if (config != null)
-				PersonalPressure = MathHelper.Clamp(config.PersonalPressure, 0, 200);
+				PersonalPressure = Math.Clamp(config.PersonalPressure, 0, 200);
 			if (PersonalPressure >= 170)
 				ChallengeMark = true;
 		}
@@ -184,7 +185,7 @@ namespace Hysteria.Common.Ledger
 			if (player == null || !player.active)
 				return;
 			var hp = player.GetModPlayer<HysteriaPlayer>();
-			hp.PersonalPressure = MathHelper.Clamp(pressure, 0, 200);
+			hp.PersonalPressure = Math.Clamp(pressure, 0, 200);
 			hp.ChallengeMark = mark;
 
 			// Server relays so every client agrees on targeting weights.

@@ -211,7 +211,7 @@ namespace Hysteria.Common.Ambient
 				NPC npc = Main.npc[i];
 				if (!npc.active || npc.friendly || npc.townNPC)
 					continue;
-				bool isThreat = npc.boss || (Main.invasionType > 0 && npc.invasionSlot > 0);
+				bool isThreat = npc.boss || Main.invasionType > 0;
 				if (!isThreat)
 					continue;
 				_threatCenter = npc.Center;

@@ -43,8 +43,8 @@ namespace Hysteria.Common.Ledger
 		// Vanilla seed pools by faction and role. The classifier chunk
 		// generalises this to modded enemies; until then raids use
 		// enemies we understand, ambient modded enemies are left alone.
-		private static readonly Dictionary<Faction, (int[] melee, int[] ranged, int[] flyer)> Pools =
-			new Dictionary<Faction, (int[], int[], int[])>
+		private static readonly Dictionary<Faction, (short[] melee, short[] ranged, short[] flyer)> Pools =
+			new Dictionary<Faction, (short[], short[], short[])>
 		{
 			[Faction.Wilds] = (
 				new[] { NPCID.Zombie, NPCID.Skeleton, NPCID.GoblinPeon, NPCID.GoblinWarrior },
@@ -284,7 +284,7 @@ namespace Hysteria.Common.Ledger
 			float fearMult = 1f - Math.Min(0.4f, mem.Fear / 250f);
 
 			int budget = (int)(eraBase * levelMult * shareMult * capability * fearMult);
-			return MathHelper.Clamp(budget, 4, 90);
+			return Math.Clamp(budget, 4, 90);
 		}
 
 		private void StartRaid(HysteriaServerConfig config, ThreatLedger ledger, Faction faction, EntryArc arc)

@@ -96,7 +96,7 @@ namespace Hysteria.Common.NPCs
 			NPCID.DD2SkeletonT1, NPCID.DD2SkeletonT3,
 			NPCID.DD2WitherBeastT2, NPCID.DD2WitherBeastT3,
 			NPCID.DD2DrakinT2, NPCID.DD2DrakinT3,
-			NPCID.DD2KoboldT2, NPCID.DD2KoboldT3,
+			NPCID.DD2KoboldWalkerT2, NPCID.DD2KoboldWalkerT3, NPCID.DD2KoboldFlyerT2, NPCID.DD2KoboldFlyerT3,
 			NPCID.DD2LightningBugT3, NPCID.DD2OgreT2, NPCID.DD2OgreT3,
 			NPCID.DD2Betsy,
 			NPCID.LunarTowerSolar, NPCID.LunarTowerVortex,

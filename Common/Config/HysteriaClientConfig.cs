@@ -8,7 +8,7 @@ namespace Hysteria.Common.Config
 	{
 		public override ConfigScope Mode => ConfigScope.ClientSide;
 
-		[Header("Personal pressure")]
+		[Header("PersonalPressure")]
 		[Label("How much the horde cares about you")]
 		[Tooltip("Lower it if raids are ruining your night. Raise it if you want to be hunted. Nobody else sees this.")]
 		[Range(0, 200)]
