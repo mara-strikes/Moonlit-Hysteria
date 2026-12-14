@@ -8,6 +8,7 @@ using Hysteria.Common.Ambient;
 using Hysteria.Common.Config;
 using Hysteria.Common.Ledger;
 using Hysteria.Common.Systems;
+using Hysteria.Common.Features;
 
 namespace Hysteria.Common.Debug
 {
@@ -19,6 +20,9 @@ namespace Hysteria.Common.Debug
 	{
 		private static string Layout =>
 			Environment.GetEnvironmentVariable("HYSTEST_LAYOUT") ?? "shoebox";
+		private static bool TdMode =>
+			Environment.GetEnvironmentVariable("HYSTEST_TD") == "1";
+		private static readonly System.Collections.Generic.List<(int x,int y)> TdDoors = new();
 
 		private static void Log(string msg) =>
 			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYSTEST] " + msg);
@@ -48,6 +52,7 @@ namespace Hysteria.Common.Debug
 				director.PostUpdateWorld();
 				forecast.PostUpdateWorld();
 				raid.PostUpdateWorld();
+				ModContent.GetInstance<DefenceSystem>().PostUpdateWorld();
 				threat.PostUpdateNPCs();
 				for (int i = 0; i < Main.maxNPCs; i++)
 				{
@@ -160,6 +165,72 @@ namespace Hysteria.Common.Debug
 			}
 		}
 
+		private static string DoorStates()
+		{
+			string r = "";
+			foreach (var d in TdDoors)
+				for (int dx = -2; dx <= 2; dx++)
+					for (int dy = -3; dy <= 1; dy++)
+					{
+						Tile t = Main.tile[d.x + dx, d.y + dy];
+						if (t.HasTile && (t.TileType == TileID.OpenDoor || t.TileType == TileID.ClosedDoor))
+							r += $"{d.x + dx},{d.y + dy}:{(t.TileType == TileID.OpenDoor ? "open" : "closed")} ";
+					}
+			return r;
+		}
+
+		private static void BuildDefences(int ax, int ay)
+		{
+			// Walls + traps + wiring-ish investment around town.
+			for (int x = ax - 12; x <= ax + 12; x++)
+			{
+				Place(x, ay + 3, TileID.StoneSlab);
+				if (x % 3 == 0) Place(x, ay + 4, TileID.Traps);
+			}
+			for (int yy = ay - 8; yy <= ay + 3; yy++)
+			{
+				Place(ax - 12, yy, TileID.StoneSlab);
+				Place(ax + 12, yy, TileID.StoneSlab);
+			}
+			// Campfire beacons on the platform line.
+			foreach (int dx in new[] { -6, 0, 6 })
+			{
+				Place(ax + dx, ay + 2, TileID.StoneSlab);
+				Place(ax + dx + 1, ay + 2, TileID.StoneSlab);
+				Place(ax + dx + 2, ay + 2, TileID.StoneSlab);
+				for (int i = 0; i < 3; i++)
+					for (int j = 0; j < 2; j++)
+					{
+						Tile ct2 = Main.tile[ax + dx + i, ay + j];
+						ct2.ResetToType(TileID.Campfire);
+						ct2.TileFrameX = (short)(i * 18);
+						ct2.TileFrameY = (short)(j * 18);
+					}
+				Tile ct = Main.tile[ax + dx, ay];
+				Log($"td campfire dx={dx} tile={ct.TileType} frame={ct.TileFrameX},{ct.TileFrameY}");
+			}
+			// Two open doors in the side walls.
+			foreach (int dx in new[] { -12, 12 })
+			{
+				int x = ax + dx;
+				for (int yy = ay - 2; yy <= ay + 1; yy++) Clear(x, yy);
+				Place(x, ay + 2, TileID.StoneSlab);
+				Place(x, ay - 3, TileID.StoneSlab);
+				for (int xx = x; xx <= x + 1; xx++)
+					for (int yy = ay - 1; yy <= ay + 1; yy++)
+					{
+						Tile dt = Main.tile[xx, yy];
+						dt.ResetToType(TileID.OpenDoor);
+						dt.TileFrameX = (short)((xx - x) * 18);
+						dt.TileFrameY = (short)((yy - (ay - 1)) * 18);
+					}
+				bool opened = true;
+				Log($"td door forced opened={opened} tile={Main.tile[x, ay + 1].TileType}");
+				TdDoors.Add((x, ay + 1));
+				Log($"td door at {x},{ay+1} opened={opened}");
+			}
+		}
+
 		private static void Run()
 		{
 			// Fresh world should only have the Guide; clear any town NPCs
@@ -176,6 +247,13 @@ namespace Hysteria.Common.Debug
 			config.Level = HysteriaLevel.Hysteria;
 			config.ProbesEnabled = true;
 			config.ForecastEnabled = true;
+			if (TdMode)
+			{
+				Presets.Apply(HysteriaPreset.HoldTheTown);
+				config.Level = HysteriaLevel.Hysteria;
+				BuildDefences(ax, ay);
+				Log($"td preset={Presets.CurrentPreset} tdEnabled={DefenceSystem.TowerDefenceActive} doors={TdDoors.Count} doorStates={DoorStates()}");
+			}
 
 			Main.player[0].active = true;
 			Main.player[0].name = "hystest-dummy";
@@ -212,6 +290,35 @@ namespace Hysteria.Common.Debug
 			Step(8000); // through dusk (54000) into night: forecast, probe, raid wave 1+2
 			Snapshot("raid-start", anchor);
 
+			if (TdMode)
+			{
+				Step(600); // let defence scan + barricade fire
+				Log($"td rating={DefenceSystem.DefenceRating:F3} budgetMult={DefenceSystem.BudgetMultiplier:F3} payoutMult={DefenceSystem.PayoutMultiplier:F3} doorsDuringRaid={DoorStates()}");
+				// Beacon slow: park a raider by a campfire, set velocity,
+				// drive only DefenceSystem (no NPC update) for 30 calls.
+				for (int i = 0; i < Main.maxNPCs; i++)
+				{
+					NPC n = Main.npc[i];
+					if (!n.active || !n.GetGlobalNPC<RaidNPC>().IsRaid) continue;
+					n.position = new Vector2(ax * 16f, (ay + 1) * 16f);
+					n.velocity = new Vector2(10f, 0f);
+					float before = n.velocity.Length();
+					var def = ModContent.GetInstance<DefenceSystem>();
+					for (int k = 0; k < 30; k++) def.PostUpdateWorld();
+					Log($"td beaconSlow before={before:F2} after={n.velocity.Length():F2}");
+					break;
+				}
+				// Mid-raid tribute buy-off: drop 5 gold at anchor.
+				int item = Item.NewItem(new EntitySource_Misc("hystest"), anchor, ItemID.GoldCoin, 5);
+				Log($"td tribute dropped item={item}");
+				Step(600);
+				Snapshot("td-after-tribute", anchor);
+				Step(7200);
+				Snapshot("td-retreat", anchor);
+				Log($"td doorsAfterRaid={DoorStates()}");
+				Log("HARNESS DONE");
+				return;
+			}
 			Step(3600); // persistence over time/distance
 			Snapshot("raid-persist", anchor);
 

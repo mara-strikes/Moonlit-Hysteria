@@ -1,0 +1,430 @@
+using System;
+using System.Collections.Generic;
+using Hysteria.Common.Ambient;
+using Hysteria.Common.Config;
+using Hysteria.Common.Ledger;
+using Hysteria.Common.Systems;
+using Microsoft.Xna.Framework;
+using Terraria;
+using Terraria.Chat;
+using Terraria.DataStructures;
+using Terraria.ID;
+using Terraria.Localization;
+using Terraria.ModLoader;
+using Terraria.ModLoader.IO;
+
+namespace Hysteria.Common.Features
+{
+	// Fun pass. Observer-only: this file edits no other system, it
+	// watches raid/probe state through public hooks and adds the
+	// moments around them. Payout top-up, leader recognition, dawn
+	// aftermath, scout interception, first-probe teaching.
+	//
+	// Voice: restrained vanilla register, proper sentences, dry.
+	// One line at a time, never a speech. Silent chattiness in
+	// singleplayer suppresses every line here.
+	public class FunSystem : ModSystem
+	{
+		private int tickTimer;
+		private bool wasDaytime = true;
+
+		// Raid observation. References, not indices: NPC slots reuse.
+		private readonly HashSet<NPC> seenRaid = new HashSet<NPC>();
+		private bool raidWasActive;
+		private int raidSpawned;
+		private int raidKilled;
+		private Faction raidFaction = Faction.Wilds;
+		private string leaderName = "";
+		private bool leaderDiedThisRaid;
+		private NPC announcedLeader;
+
+		// Night memory for the dawn moment.
+		private bool troubleLastNight;
+		private bool leaderDiedLastNight;
+		private string deadLeaderName = "";
+
+		// First-probe teaching, once per world.
+		private bool taughtFirstProbe;
+		private bool taughtFirstOutcome;
+		private bool probeWasTonight;
+
+		public override void ClearWorld()
+		{
+			seenRaid.Clear();
+			raidWasActive = false;
+			raidSpawned = 0;
+			raidKilled = 0;
+			leaderName = "";
+			leaderDiedThisRaid = false;
+			announcedLeader = null;
+			troubleLastNight = false;
+			leaderDiedLastNight = false;
+			deadLeaderName = "";
+			taughtFirstProbe = false;
+			taughtFirstOutcome = false;
+			probeWasTonight = false;
+			wasDaytime = true;
+		}
+
+		public override void OnWorldLoad() => wasDaytime = Main.dayTime;
+
+		public override void PostUpdateWorld()
+		{
+			if (Main.netMode == NetmodeID.MultiplayerClient)
+				return;
+
+			// Dawn transition: the aftermath moment, once.
+			if (!wasDaytime && Main.dayTime)
+				OnDawn();
+			wasDaytime = Main.dayTime;
+
+			if (++tickTimer < 30)
+				return;
+			tickTimer = 0;
+
+			ObserveProbe();
+			ObserveRaid();
+		}
+
+		// ---- first probe teaching -----------------------------------
+		// The first scout teaches the loop by existing. One plain line
+		// when it shows up, one when the outcome lands. After that the
+		// player knows, and we shut up about it forever.
+
+		private void ObserveProbe()
+		{
+			bool probeTonight = DirectorSystem.ProbeTonight && !Main.dayTime;
+			if (probeTonight && !probeWasTonight)
+			{
+				troubleLastNight = true;
+				if (!taughtFirstProbe)
+				{
+					taughtFirstProbe = true;
+					Announce("That one is a scout. Kill it and tonight stays quieter; let it run home and they will know the way in.");
+				}
+			}
+			probeWasTonight = probeTonight;
+		}
+
+		// Called by FunNPC when a probe-type enemy dies near town on a
+		// probe night. Interception is real counterplay: the raid it
+		// was feeding gets weaker, and the town pays a little coin.
+		internal void OnScoutIntercepted(NPC npc)
+		{
+			ThreatLedger ledger = ThreatLedger.Instance;
+			Faction faction = ThreatLedger.FactionForNPC(npc);
+			ledger.AddAttention(-12f);
+			DirectorSystem.AddAttention(-6f);
+			FactionMemory mem = ledger.Of(faction);
+			mem.Fear = Math.Min(100f, mem.Fear + 8f);
+
+			// Small coin, era-scaled. A scout's pockets, not a vault.
+			int copper = ThreatLedger.CurrentEra() switch {
+				Era.PreBoss => 2500,
+				Era.Probing => 4000,
+				Era.Hardmode => 8000,
+				Era.PostPlantera => 12000,
+				_ => 16000
+			};
+			DropCoins(npc.Center, copper, "HysteriaScoutReward");
+
+			if (!taughtFirstOutcome)
+			{
+				taughtFirstOutcome = true;
+				Announce("Scout down. Whatever was planning to follow it will have to guess now.");
+			}
+			else
+			{
+				Announce(Pick(new[] {
+					"Scout down. That buys the town a quieter night.",
+					"That scout will not be reporting back.",
+					"Good catch. They will be guessing at the way in now."
+				}));
+			}
+		}
+
+		// ---- raid observation ---------------------------------------
+
+		private void ObserveRaid()
+		{
+			bool raidActive = false;
+			for (int i = 0; i < Main.maxNPCs; i++)
+			{
+				NPC npc = Main.npc[i];
+				if (npc == null || !npc.active)
+					continue;
+				var raid = npc.GetGlobalNPC<RaidNPC>();
+				if (!raid.IsRaid)
+					continue;
+				raidActive = true;
+				raidFaction = raid.Faction;
+				if (seenRaid.Add(npc))
+					raidSpawned++;
+				if (raid.IsLeader && npc != announcedLeader)
+				{
+					announcedLeader = npc;
+					leaderName = string.IsNullOrEmpty(npc.GivenName)
+						? "Their leader" : npc.GivenName;
+					AnnounceLeaderIntro(raid.Faction);
+				}
+			}
+
+			if (raidActive && !raidWasActive)
+			{
+				troubleLastNight = true;
+				leaderDiedThisRaid = false;
+			}
+			if (!raidActive && raidWasActive)
+				OnRaidEnd();
+			raidWasActive = raidActive;
+		}
+
+		internal void NoteRaidKill(NPC npc, bool wasLeader)
+		{
+			raidKilled++;
+			if (wasLeader)
+			{
+				leaderDiedThisRaid = true;
+				leaderDiedLastNight = true;
+				deadLeaderName = leaderName;
+			}
+		}
+
+		// Fresh leaders get recognised. Returning leaders already get
+		// their grudge line from RaidSystem, so we only speak when
+		// this name has no history: no scars, no grudge.
+		private void AnnounceLeaderIntro(Faction faction)
+		{
+			LeaderRecord leader = ThreatLedger.Instance.Of(faction).Leader;
+			if (leader.Scars > 0 || !string.IsNullOrEmpty(leader.GrudgePlayerKey))
+				return;
+			string name = leaderName;
+			Announce(Pick(new[] {
+				$"{name} is leading this one. The others will follow {name}'s lead.",
+				$"That is {name} out front. Drop {name} and the rest will lose their nerve.",
+				$"{name} brought them here. {name} is the one to watch."
+			}));
+		}
+
+		// ---- payout tuning ------------------------------------------
+		// RaidSystem pays a flat-ish base (about a gold at rig
+		// budgets) and Defence adds a small bonus. This tops the
+		// total up to a target that scales with squad size, era,
+		// level, defence, and challenge marks, so a defended town
+		// feels paid in proportion to what it held off. Only the
+		// remainder drops here; nothing double-pays.
+
+		private void OnRaidEnd()
+		{
+			int spawned = raidSpawned;
+			int killed = raidKilled;
+			seenRaid.Clear();
+			raidSpawned = 0;
+			raidKilled = 0;
+			announcedLeader = null;
+
+			// Same bar as RaidSystem: the town actually held.
+			if (spawned < 4 || killed < Math.Max(2, spawned / 2))
+				return;
+
+			var config = ModContent.GetInstance<HysteriaServerConfig>();
+			float eraMult = ThreatLedger.CurrentEra() switch {
+				Era.PreBoss => 1f,
+				Era.Probing => 1.6f,
+				Era.Hardmode => 3f,
+				Era.PostPlantera => 4.5f,
+				_ => 6f
+			};
+			float levelMult = config == null ? 1f : config.Level switch {
+				HysteriaLevel.Stirring => 1f,
+				HysteriaLevel.Frenzy => 1.3f,
+				HysteriaLevel.Hysteria => 1.6f,
+				_ => 0.8f
+			};
+			bool marked = false;
+			for (int i = 0; i < Main.maxPlayers; i++)
+			{
+				Player player = Main.player[i];
+				if (player != null && player.active
+					&& player.GetModPlayer<HysteriaPlayer>().ChallengeMark)
+					marked = true;
+			}
+
+			// Target total in copper: roughly half a gold per raider
+			// faced pre-hardmode, scaling up by era. A small early
+			// raid pays a few gold; a post-Moon-Lord squad pays real
+			// money. Capped so farming raids is a loop, not a mint.
+			float target = spawned * 5000f * eraMult * levelMult
+				* DefenceSystem.PayoutMultiplier
+				* (marked ? 1.5f : 1f)
+				* (leaderDiedThisRaid ? 1.25f : 1f);
+			target = Math.Min(target, 750000f); // 75 gold ceiling
+
+			// What the other systems already dropped: RaidSystem base
+			// (gold-floored) plus Defence bonus when it applies.
+			int baseCoins = 2000 + killed * 350;
+			if (marked)
+				baseCoins = (int)(baseCoins * 1.5f);
+			float alreadyPaid = Math.Max(1, baseCoins / 10000) * 10000f;
+			if (DefenceSystem.DefenceRating >= 0.25f)
+				alreadyPaid += Math.Max(1, (int)(DefenceSystem.DefenceRating * 4f)) * 10000f;
+
+			int remainder = (int)(target - alreadyPaid);
+			if (remainder < 100) // less than a silver: not worth a drop
+				return;
+			DropCoins(RaidSystem.TownAnchor(), remainder, "HysteriaRaidPayoutTopUp");
+		}
+
+		// Mixed denominations, so the drop reads like loot instead of
+		// a single gold coin doing all the work.
+		private static void DropCoins(Vector2 pos, int copper, string source)
+		{
+			int gold = copper / 10000;
+			int silver = copper % 10000 / 100;
+			int rest = copper % 100;
+			if (gold > 0)
+				Item.NewItem(new EntitySource_Misc(source), pos, ItemID.GoldCoin, gold);
+			if (silver > 0)
+				Item.NewItem(new EntitySource_Misc(source),
+					pos + new Vector2(Main.rand.Next(-24, 25), 0), ItemID.SilverCoin, silver);
+			if (rest > 0)
+				Item.NewItem(new EntitySource_Misc(source),
+					pos + new Vector2(Main.rand.Next(-24, 25), 0), ItemID.CopperCoin, rest);
+		}
+
+		// ---- dawn aftermath -----------------------------------------
+		// The morning after trouble: town NPCs drift together instead
+		// of pacing alone, critters come back, and at most one plain
+		// line. Quiet nights get a quiet dawn; nothing happens.
+
+		private void OnDawn()
+		{
+			if (!troubleLastNight)
+				return;
+			troubleLastNight = false;
+
+			Vector2 anchor = RaidSystem.TownAnchor();
+
+			// NPCs cluster near the anchor for a moment. Capped bias,
+			// horizontal only, same manners as FriendlyAI.
+			for (int i = 0; i < Main.maxNPCs; i++)
+			{
+				NPC npc = Main.npc[i];
+				if (npc == null || !npc.active || !npc.townNPC)
+					continue;
+				float dx = anchor.X - npc.Center.X;
+				if (Math.Abs(dx) > 40f * 16f || Math.Abs(dx) < 3f * 16f)
+					continue;
+				npc.velocity.X = MathHelper.Clamp(
+					npc.velocity.X + Math.Sign(dx) * 0.6f, -1.6f, 1.6f);
+				npc.direction = Math.Sign(dx);
+			}
+
+			// Critters return, if the area is not already full of them.
+			int critters = 0;
+			for (int i = 0; i < Main.maxNPCs; i++)
+			{
+				NPC npc = Main.npc[i];
+				if (npc != null && npc.active && npc.catchItem != 0
+					&& Vector2.DistanceSquared(npc.Center, anchor) < 60f * 16f * 60f * 16f)
+					critters++;
+			}
+			if (critters < 3)
+			{
+				int[] dawnCritters = { NPCID.Bunny, NPCID.Bird, NPCID.Squirrel, NPCID.Butterfly };
+				for (int n = 0; n < 3; n++)
+				{
+					Vector2 pos = RaidSystem.FindOpenSpawn(anchor
+						+ new Vector2(Main.rand.Next(-30, 31) * 16f, -6f * 16f));
+					NPC.NewNPC(new EntitySource_Misc("HysteriaDawnCritters"),
+						(int)pos.X, (int)pos.Y, dawnCritters[Main.rand.Next(dawnCritters.Length)]);
+				}
+			}
+
+			// One line max. Leader-death variety lives here, at dawn,
+			// so it never doubles RaidSystem's death announce.
+			if (leaderDiedLastNight && !string.IsNullOrEmpty(deadLeaderName))
+			{
+				string name = deadLeaderName;
+				Announce(Pick(new[] {
+					$"Morning. {name} will not be leading anyone back here.",
+					$"The town is still standing, and {name} is not. Fair trade.",
+					$"Quiet out there now. Losing {name} took the fight out of them."
+				}));
+			}
+			else
+			{
+				Announce(Pick(new[] {
+					"Morning. The town held, and everyone is pretending they slept fine.",
+					"Daylight, and the critters are back. That is usually a good sign.",
+					"Morning. Whatever came in the night has gone home to think it over."
+				}));
+			}
+			leaderDiedLastNight = false;
+			deadLeaderName = "";
+		}
+
+		// ---- plumbing ------------------------------------------------
+
+		private static string Pick(string[] lines) => lines[Main.rand.Next(lines.Length)];
+
+		internal static void Announce(string line)
+		{
+			// Silent chattiness means silent, at least where we can
+			// see the client config. Server broadcast cannot read
+			// per-client settings; that needs a packet, flagged.
+			if (Main.netMode == NetmodeID.SinglePlayer)
+			{
+				var client = ModContent.GetInstance<HysteriaClientConfig>();
+				if (client != null && client.ChattinessLevel == Chattiness.Silent)
+					return;
+			}
+			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYST-ANNOUNCE] " + line);
+			if (Main.netMode == NetmodeID.SinglePlayer)
+				Main.NewText(line, 255, 220, 160);
+			else if (Main.netMode == NetmodeID.Server)
+				ChatHelper.BroadcastChatMessage(NetworkText.FromLiteral(line), new Color(255, 220, 160));
+		}
+
+		public override void SaveWorldData(TagCompound tag)
+		{
+			tag["taughtFirstProbe"] = taughtFirstProbe;
+			tag["taughtFirstOutcome"] = taughtFirstOutcome;
+		}
+
+		public override void LoadWorldData(TagCompound tag)
+		{
+			taughtFirstProbe = tag.GetBool("taughtFirstProbe");
+			taughtFirstOutcome = tag.GetBool("taughtFirstOutcome");
+		}
+	}
+
+	// Kill watching for the fun pass: raid kills for payout maths,
+	// scout interception on probe nights. Probe identity is private
+	// to ProbeSystem, so interception is inferred the honest way:
+	// a scout-type enemy dying near town on a probe night.
+	public class FunNPC : GlobalNPC
+	{
+		public override void OnKill(NPC npc)
+		{
+			if (Main.netMode == NetmodeID.MultiplayerClient)
+				return;
+			var fun = ModContent.GetInstance<FunSystem>();
+			if (fun == null)
+				return;
+
+			var raid = npc.GetGlobalNPC<RaidNPC>();
+			if (raid.IsRaid)
+			{
+				fun.NoteRaidKill(npc, raid.IsLeader);
+				return;
+			}
+
+			bool scoutType = npc.type == NPCID.GoblinScout
+				|| npc.type == NPCID.PirateDeckhand;
+			if (scoutType && DirectorSystem.ProbeTonight && !Main.dayTime
+				&& Vector2.Distance(npc.Center, RaidSystem.TownAnchor()) < 120f * 16f)
+				fun.OnScoutIntercepted(npc);
+		}
+	}
+}

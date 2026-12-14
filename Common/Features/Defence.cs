@@ -235,6 +235,7 @@ namespace Hysteria.Common.Features
 		{
 			int cx = (int)(anchor.X / 16f);
 			int cy = (int)(anchor.Y / 16f);
+			var seen = new HashSet<Point>();
 			for (int x = cx - ScanRadiusX; x <= cx + ScanRadiusX; x++)
 			{
 				if (x < 0 || x >= Main.maxTilesX)
@@ -247,11 +248,27 @@ namespace Hysteria.Common.Features
 					if (tile == null || !tile.HasTile
 						|| tile.TileType != TileID.OpenDoor)
 						continue;
-					// Close only. No tile is placed or destroyed,
-					// and we remember exactly which doors we
-					// touched so restore is exact.
-					if (WorldGen.CloseDoor(x, y, forced: true))
-						barricadedDoors.Add(new Point(x, y));
+					// Open doors are 2x3. Find the top-left of the
+					// door from its frame, once per door. Manual
+					// transform instead of WorldGen.CloseDoor,
+					// which deletes doors whose frames it dislikes.
+					int left = x - tile.TileFrameX / 18 % 2;
+					int top = y - tile.TileFrameY / 18 % 3;
+					var origin = new Point(left, top);
+					if (!seen.Add(origin))
+						continue;
+					short styleFrameX = (short)(tile.TileFrameX / 36 * 36);
+					for (int xx = left; xx <= left + 1; xx++)
+						for (int yy = top; yy <= top + 2; yy++)
+							Main.tile[xx, yy].ClearTile();
+					for (int yy = top; yy <= top + 2; yy++)
+					{
+						Tile dt = Main.tile[left, yy];
+						dt.ResetToType(TileID.ClosedDoor);
+						dt.TileFrameX = styleFrameX;
+						dt.TileFrameY = (short)((yy - top) * 18);
+					}
+					barricadedDoors.Add(origin);
 				}
 			}
 			if (barricadedDoors.Count > 0)
@@ -262,10 +279,21 @@ namespace Hysteria.Common.Features
 		{
 			foreach (Point door in barricadedDoors)
 			{
-				Tile tile = Main.tile[door.X, door.Y];
-				if (tile != null && tile.HasTile
-					&& tile.TileType == TileID.ClosedDoor)
-					WorldGen.OpenDoor(door.X, door.Y, direction: 1);
+				Tile top = Main.tile[door.X, door.Y];
+				if (top == null || !top.HasTile
+					|| top.TileType != TileID.ClosedDoor)
+					continue;
+				short styleFrameX = top.TileFrameX;
+				for (int yy = door.Y; yy <= door.Y + 2; yy++)
+					Main.tile[door.X, yy].ClearTile();
+				for (int xx = door.X; xx <= door.X + 1; xx++)
+					for (int yy = door.Y; yy <= door.Y + 2; yy++)
+					{
+						Tile dt = Main.tile[xx, yy];
+						dt.ResetToType(TileID.OpenDoor);
+						dt.TileFrameX = (short)(styleFrameX + (xx - door.X) * 18);
+						dt.TileFrameY = (short)((yy - door.Y) * 18);
+					}
 			}
 			barricadedDoors.Clear();
 		}
