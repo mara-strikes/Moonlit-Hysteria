@@ -146,6 +146,7 @@ namespace Hysteria.Common.Features
 
 		internal static void Announce(string line)
 		{
+			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYST-ANNOUNCE] " + line);
 			if (Main.netMode == NetmodeID.SinglePlayer)
 				Main.NewText(line, 200, 190, 230);
 			else if (Main.netMode == NetmodeID.Server)

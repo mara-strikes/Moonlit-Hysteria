@@ -22,6 +22,7 @@ namespace Hysteria.Common.Systems
 		public static EntryArc LastProbeArc { get; private set; } = EntryArc.West;
 		public static bool ProbeEscapedLastTime { get; private set; }
 		public static bool ProbePlannedTonight { get; private set; }
+		public static bool ProbeTonight { get; private set; }
 
 		private int tickTimer;
 		private bool wasDaytime = true;
@@ -39,6 +40,7 @@ namespace Hysteria.Common.Systems
 			LastProbeArc = EntryArc.West;
 			ProbeEscapedLastTime = false;
 			ProbePlannedTonight = false;
+			ProbeTonight = false;
 		}
 
 		public override void OnWorldLoad()
@@ -77,6 +79,7 @@ namespace Hysteria.Common.Systems
 			if (ProbePlannedTonight && Main.netMode != NetmodeID.MultiplayerClient)
 			{
 				ProbePlannedTonight = false;
+				ProbeTonight = true;
 				ProbeSystem.SpawnProbe(ChooseArc());
 			}
 		}
@@ -84,6 +87,7 @@ namespace Hysteria.Common.Systems
 		private void PlanNight()
 		{
 			ProbePlannedTonight = false;
+			ProbeTonight = false;
 
 			if (Main.netMode == NetmodeID.MultiplayerClient)
 				return;
@@ -114,7 +118,10 @@ namespace Hysteria.Common.Systems
 			};
 
 			if (Attention >= threshold)
+			{
 				ProbePlannedTonight = true;
+				ProbeTonight = true;
+			}
 		}
 
 		// Rotate arcs, and lean away from the arc the player just defended.

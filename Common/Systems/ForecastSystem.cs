@@ -32,6 +32,7 @@ namespace Hysteria.Common.Systems
 			string line = BuildLine();
 			if (line == null)
 				return;
+			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYST-ANNOUNCE] " + line);
 
 			if (Main.netMode == NetmodeID.Server)
 			{
@@ -52,7 +53,7 @@ namespace Hysteria.Common.Systems
 				return null; // vanilla already announces this, loudly
 
 			bool fullMoon = Main.moonPhase == 0;
-			bool probeComing = DirectorSystem.ProbePlannedTonight;
+			bool probeComing = DirectorSystem.ProbePlannedTonight || DirectorSystem.ProbeTonight;
 			bool highAttention = DirectorSystem.Attention > DirectorSystem.AttentionCap() * 0.5f;
 
 			if (probeComing)

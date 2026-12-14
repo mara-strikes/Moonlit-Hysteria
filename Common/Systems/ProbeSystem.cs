@@ -17,6 +17,7 @@ namespace Hysteria.Common.Systems
 		private bool isProbe;
 		private EntryArc arc;
 		private int observeTimer;
+		private int probeTicks;
 		private int fleeTimer;
 		private bool fleeing;
 		private bool outcomeRecorded;
@@ -33,7 +34,7 @@ namespace Hysteria.Common.Systems
 			// Scout-flavoured vanilla types by era. Goblin Scout is the
 			// obvious pre-hardmode pick; he already exists to watch you.
 			int type = Main.hardMode ? NPCID.PirateDeckhand : NPCID.GoblinScout;
-			Vector2 pos = TownAnchor.ArcSpawnPoint(arc);
+			Vector2 pos = global::Hysteria.Common.Ledger.RaidSystem.FindOpenSpawn(TownAnchor.ArcSpawnPoint(arc));
 
 			int index = NPC.NewNPC(new EntitySource_Misc("HysteriaProbe"),
 				(int)pos.X, (int)pos.Y, type);
@@ -69,6 +70,15 @@ namespace Hysteria.Common.Systems
 		{
 			if (!isProbe || !npc.active)
 				return;
+			// A scout stuck in rock or fallen off a sky base must not
+			// hang around forever: after 90s it is gone, outcome escaped.
+			if (++probeTicks > 60 * 90)
+			{
+				RecordOutcome(escaped: true);
+				npc.active = false;
+				npc.netUpdate = true;
+				return;
+			}
 			npc.despawnEncouraged = false;
 			if (npc.timeLeft < 60 * 60)
 				npc.timeLeft = 60 * 60 * 10;

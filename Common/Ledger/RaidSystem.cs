@@ -24,8 +24,11 @@ namespace Hysteria.Common.Ledger
 		private Faction? scheduledFaction;
 		private EntryArc scheduledArc;
 
-		private readonly List<int> squad = new List<int>();
-		private int leaderIndex = -1;
+		// References, not indices: NPC slots get reused after death,
+		// and an index-based leader check reads a fresh spawn as the
+		// leader still being alive.
+		private readonly List<NPC> squad = new List<NPC>();
+		private NPC leaderNpc;
 		private Faction activeFaction;
 		private Vector2 anchor;
 		private int squadSpawned;
@@ -232,9 +235,12 @@ namespace Hysteria.Common.Ledger
 			for (int i = 0; i < Main.maxNPCs; i++)
 			{
 				NPC npc = Main.npc[i];
-				if (npc != null && npc.active && npc.townNPC)
+				if (npc != null && npc.active && npc.townNPC && !npc.homeless)
 				{
-					sum += npc.Center;
+					// Home tile, not current position: sky-base NPCs
+					// fall, underground NPCs wander, the town is
+					// where they live, not where they ended up.
+					sum += new Vector2(npc.homeTileX * 16f, npc.homeTileY * 16f);
 					count++;
 				}
 			}
@@ -296,7 +302,7 @@ namespace Hysteria.Common.Ledger
 			anchor = TownAnchor();
 			activeFaction = faction;
 			squad.Clear();
-			leaderIndex = -1;
+			leaderNpc = null;
 			squadSpawned = 0;
 			squadKilled = 0;
 			retreating = false;
@@ -323,12 +329,16 @@ namespace Hysteria.Common.Ledger
 			float meleeWeight = 0.5f * meleeKnob;
 			float rangedWeight = 0.3f * rangedKnob;
 			float flyerWeight = 0.2f * flyerKnob;
+			// Sky town: ground squads fall to the surface and never
+			// arrive. Factions are not stupid; they send wings.
+			if (anchor.Y < Main.worldSurface * 16f - 60f * 16f)
+				flyerWeight *= 4f;
 			float totalWeight = meleeWeight + rangedWeight + flyerWeight;
 
 			if (withLeader)
 			{
 				int leaderType = pool.melee[Main.rand.Next(pool.melee.Length)];
-				leaderIndex = SpawnRaidNPC(ledger, faction, arc, leaderType, isLeader: true);
+				SpawnRaidNPC(ledger, faction, arc, leaderType, isLeader: true);
 				points -= 6;
 			}
 
@@ -358,6 +368,7 @@ namespace Hysteria.Common.Ledger
 			};
 			pos.X += Main.rand.Next(-80, 80);
 			pos.Y += Main.rand.Next(-60, 60);
+			pos = FindOpenSpawn(pos);
 
 			int index = NPC.NewNPC(new EntitySource_SpawnNPC(), (int)pos.X, (int)pos.Y, type);
 			if (index < 0 || index >= Main.maxNPCs)
@@ -372,13 +383,43 @@ namespace Hysteria.Common.Ledger
 			// eat them before they arrive.
 			npc.despawnEncouraged = false;
 			npc.timeLeft = 60 * 60 * 10;
-			squad.Add(index);
+			squad.Add(npc);
+			if (isLeader)
+				leaderNpc = npc;
 			squadSpawned++;
 
 			if (isLeader)
 				TagLeader(ledger, faction, npc);
 			npc.netUpdate = true;
 			return index;
+		}
+
+		// Underground towns and below-arcs spawn inside solid ground
+		// otherwise, and a squad stuck in rock is not a raid. Scan
+		// upward, then in widening rings, for open space.
+		internal static Vector2 FindOpenSpawn(Vector2 pos)
+		{
+			bool Solid(Vector2 p)
+			{
+				int x = (int)(p.X / 16f), y = (int)(p.Y / 16f);
+				if (x < 1 || y < 1 || x >= Main.maxTilesX - 1 || y >= Main.maxTilesY - 1)
+					return true;
+				Tile t = Main.tile[x, y];
+				return t != null && t.HasTile && Main.tileSolid[t.TileType];
+			}
+			if (!Solid(pos))
+				return pos;
+			for (int r = 1; r <= 40; r++)
+			{
+				for (int dx = -r; dx <= r; dx += Math.Max(1, r / 2))
+				{
+					var up = pos + new Vector2(dx * 16f, -r * 16f);
+					if (!Solid(up)) return up;
+					var side = pos + new Vector2(dx * 16f, 0f);
+					if (!Solid(side)) return side;
+				}
+			}
+			return pos;
 		}
 
 		// Nemesis-lite tagging: a returning name if the faction has one,
@@ -410,20 +451,20 @@ namespace Hysteria.Common.Ledger
 		{
 			int alive = 0;
 			bool leaderAlive = false;
-			foreach (int index in squad)
+			foreach (NPC npc in squad)
 			{
-				NPC npc = Main.npc[index];
-				if (npc != null && npc.active && npc.life > 0)
+				if (npc != null && npc.active && npc.life > 0
+					&& npc.GetGlobalNPC<RaidNPC>().IsRaid)
 				{
 					alive++;
-					if (index == leaderIndex)
+					if (npc == leaderNpc)
 						leaderAlive = true;
 				}
 			}
 
 			if (wavesLeft > 0 && --waveTimer <= 0)
 			{
-				waveTimer = 60 * 25;
+				waveTimer = 25; // UpdateRaid runs every 30 ticks: ~12.5s between waves
 				int budget = RaidBudget(ModContent.GetInstance<HysteriaServerConfig>(), ledger, activeFaction);
 				SpawnWave(ledger, activeFaction, ledger.PreferredArc(activeFaction),
 					Math.Max(6, budget / 3), withLeader: false);
@@ -438,10 +479,10 @@ namespace Hysteria.Common.Ledger
 				&& (!leaderAlive || alive <= squadSpawned * 0.35f))
 			{
 				retreating = true;
-				foreach (int index in squad)
+				wavesLeft = 0; // no fresh wave after the break
+				foreach (NPC npc in squad)
 				{
-					NPC npc = Main.npc[index];
-					if (npc != null && npc.active)
+					if (npc != null && npc.active && npc.GetGlobalNPC<RaidNPC>().IsRaid)
 						npc.GetGlobalNPC<RaidNPC>().Retreating = true;
 				}
 				Announce("The raid is breaking off, and the survivors will remember this.");
@@ -455,9 +496,9 @@ namespace Hysteria.Common.Ledger
 		{
 			raidActive = false;
 			FactionMemory mem = ledger.Of(activeFaction);
-			bool leaderEscaped = leaderIndex >= 0
-				&& Main.npc[leaderIndex] != null
-				&& Main.npc[leaderIndex].active;
+			bool leaderEscaped = leaderNpc != null
+				&& leaderNpc.active
+				&& leaderNpc.GetGlobalNPC<RaidNPC>().IsLeader;
 
 			if (leaderEscaped)
 			{
@@ -478,7 +519,7 @@ namespace Hysteria.Common.Ledger
 				}
 				if (worst != null)
 					mem.Leader.GrudgePlayerKey = worst;
-				Main.npc[leaderIndex].active = false;
+				leaderNpc.active = false;
 			}
 
 			// A defended town pays out. Raids are a loop, not a tax.
@@ -502,7 +543,7 @@ namespace Hysteria.Common.Ledger
 
 			ledger.AddAttention(-25f);
 			squad.Clear();
-			leaderIndex = -1;
+			leaderNpc = null;
 		}
 
 		private void MaybeLeaveGift(Faction faction)
@@ -536,7 +577,8 @@ namespace Hysteria.Common.Ledger
 				EntryArc.Above => "from above",
 				_ => "from below"
 			};
-			string line = $"{who} is coming {where} tonight.";
+			string verb = who.StartsWith("Things") ? "are" : "is";
+			string line = $"{who} {verb} coming {where} tonight.";
 			string hint = ledger.AdaptationHint(faction);
 			if (hint != null)
 				line += " " + hint;
@@ -545,6 +587,7 @@ namespace Hysteria.Common.Ledger
 
 		internal static void Announce(string line)
 		{
+			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info("[HYST-ANNOUNCE] " + line);
 			if (Main.netMode == NetmodeID.SinglePlayer)
 				Main.NewText(line, 255, 220, 160);
 			else if (Main.netMode == NetmodeID.Server)
@@ -570,6 +613,8 @@ namespace Hysteria.Common.Ledger
 		public Faction Faction = Faction.Wilds;
 
 		internal Vector2 Anchor;
+		private int retreatTicks;
+		private int stuckTicks;
 		private string lastHitterKey;
 		private DamageClass lastDamageClass;
 		private int retargetTimer;
@@ -587,6 +632,24 @@ namespace Hysteria.Common.Ledger
 		{
 			if (!IsRaid || npc.boss)
 				return;
+			// Stuck in solid ground (underground arcs): rescue to
+			// open space toward town instead of sitting in rock.
+			{
+				int tx = (int)(npc.Center.X / 16f), ty = (int)(npc.Center.Y / 16f);
+				bool solid = tx > 0 && ty > 0 && tx < Main.maxTilesX && ty < Main.maxTilesY
+					&& Main.tile[tx, ty] != null && Main.tile[tx, ty].HasTile
+					&& Main.tileSolid[Main.tile[tx, ty].TileType];
+				if (solid && ++stuckTicks > 180)
+				{
+					stuckTicks = 0;
+					npc.Center = RaidSystem.FindOpenSpawn(
+						Vector2.Lerp(npc.Center, Anchor, 0.5f));
+					npc.velocity = Vector2.Zero;
+					npc.netUpdate = true;
+				}
+				else if (!solid)
+					stuckTicks = 0;
+			}
 			if (!Retreating)
 			{
 				npc.despawnEncouraged = false;
@@ -596,16 +659,33 @@ namespace Hysteria.Common.Ledger
 
 			if (Retreating)
 			{
+				retreatTicks++;
 				Vector2 away = npc.Center - Anchor;
 				if (away.LengthSquared() < 1f)
 					away = new Vector2(npc.direction, -0.3f);
 				away.Normalize();
 				Vector2 desired = away * Math.Max(3f, npc.velocity.Length());
 				npc.velocity = Vector2.Lerp(npc.velocity, desired, 0.08f);
-				// Clean despawn once clear of town. No chase across the map.
-				if (Vector2.DistanceSquared(npc.Center, Anchor) > 2200f * 2200f)
+				// Clean despawn once clear of town, or after a 20s
+				// retreat. No chase across the map, and a stuck
+				// survivor must not block EndRaid forever.
+				if (Vector2.DistanceSquared(npc.Center, Anchor) > 1600f * 1600f
+					|| retreatTicks > 60 * 20)
 					npc.active = false;
 				return;
+			}
+
+			// Advance on the town when far out. Some vanilla types
+			// (antlions, slimes) will happily sit where they spawned
+			// forever; a raid that never arrives is not a raid.
+			// Capped bias only, vanilla AI still drives in close.
+			float distToAnchor = Vector2.Distance(npc.Center, Anchor);
+			if (distToAnchor > 30f * 16f)
+			{
+				Vector2 toward = Anchor - npc.Center;
+				toward.Normalize();
+				Vector2 desired = toward * Math.Max(2.5f, npc.velocity.Length());
+				npc.velocity = Vector2.Lerp(npc.velocity, desired, 0.05f);
 			}
 
 			// Target preference bends toward high-pressure and marked
