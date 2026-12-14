@@ -1,4 +1,4 @@
-# Moonlit Hysteria — spec v0.8
+# Moonlit Hysteria — spec v0.9
 
 A vanilla+ Terraria mod (tModLoader) where the world learns.
 Enemies probe, adapt, retreat, and raid. Town NPCs learn to defend
@@ -374,3 +374,21 @@ light/enclosure/furniture signals, never a requirement and never a
 style score. No valid town: raids anchor on player spawn/bed instead.
 Probe entry arcs are relative to the town anchor, not the building
 shape. Rig test matrix must include nonsense layouts before shipping.
+
+## Skybases, tower defence, builder protection (2026-12-13)
+
+No layout escapes trouble, every layout changes its shape:
+- Sky base: flyers, climbers, drop-ins from above. Walls still matter,
+  they just face a different arc.
+- Underground town: tunnel-adjacent spawns, cave factions, echoes.
+- Surface town: classic west/east arcs, sappers at doors.
+Defence is delay and shaping, never immunity and never grief: walls,
+doors, traps, lava, and wiring slow and channel squads, and detected
+defence investment reduces raid budget or raises payout. Building well
+is a strategy the director respects, not a loophole it punishes.
+
+Active tower-defence layer, opt-in by preset ("Hold the Town"):
+intercept scouts, place alarm/ward beacons, barricade doors, lure
+squads into traps, focus the leader to break morale, offer tribute
+mid-raid to end it early. Default presets stay ambient: builders get
+cohesion bonuses, calm pressure, capped raids, and no homework.
