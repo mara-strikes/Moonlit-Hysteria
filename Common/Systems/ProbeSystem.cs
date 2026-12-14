@@ -1,0 +1,129 @@
+using Microsoft.Xna.Framework;
+using Terraria;
+using Terraria.DataStructures;
+using Terraria.ID;
+using Terraria.ModLoader;
+
+namespace Hysteria.Common.Systems
+{
+	// Probes are existing vanilla enemies doing a job: approach the town,
+	// watch it for a few seconds, then run home with what they saw.
+	// No new enemy types. Steering is velocity bias in PostAI only;
+	// vanilla AI keeps driving, we never touch npc.ai[].
+	public class ProbeSystem : GlobalNPC
+	{
+		public override bool InstancePerEntity => true;
+
+		private bool isProbe;
+		private EntryArc arc;
+		private int observeTimer;
+		private int fleeTimer;
+		private bool fleeing;
+		private bool outcomeRecorded;
+
+		private const float ObserveDistance = 40f * 16f;
+		private const int ObserveTicks = 4 * 60;
+		private const int MaxFleeTicks = 15 * 60; // chase cap, then it is gone
+
+		public static void SpawnProbe(EntryArc arc)
+		{
+			if (Main.netMode == NetmodeID.MultiplayerClient)
+				return;
+
+			// Scout-flavoured vanilla types by era. Goblin Scout is the
+			// obvious pre-hardmode pick; he already exists to watch you.
+			int type = Main.hardMode ? NPCID.PirateDeckhand : NPCID.GoblinScout;
+			Vector2 pos = TownAnchor.ArcSpawnPoint(arc);
+
+			int index = NPC.NewNPC(new EntitySource_Misc("HysteriaProbe"),
+				(int)pos.X, (int)pos.Y, type);
+			if (index >= Main.maxNPCs)
+				return;
+
+			NPC npc = Main.npc[index];
+			var probe = npc.GetGlobalNPC<ProbeSystem>();
+			probe.isProbe = true;
+			probe.arc = arc;
+			npc.netUpdate = true;
+
+			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info(
+				$"Probe spawned from {arc} at tile {(int)(pos.X / 16f)},{(int)(pos.Y / 16f)}");
+		}
+
+		public override void PostAI(NPC npc)
+		{
+			if (!isProbe || !npc.active)
+				return;
+
+			Vector2 anchor = TownAnchor.AnchorWorld;
+			float distToTown = Vector2.Distance(npc.Center, anchor);
+
+			// Hurt scouts run. That is the memory mechanic, and it only
+			// applies to probes; ambient grind targets never flee.
+			if (!fleeing && npc.life < npc.lifeMax * 0.6f)
+				fleeing = true;
+
+			if (fleeing)
+			{
+				fleeTimer++;
+				Vector2 away = npc.Center - anchor;
+				if (away.LengthSquared() > 0f)
+					away.Normalize();
+				Steer(npc, away, 3.2f);
+
+				// Escaped: far enough away, or the chase has gone on long
+				// enough that continuing it would just be annoying.
+				if (distToTown > 120f * 16f || fleeTimer > MaxFleeTicks)
+				{
+					RecordOutcome(escaped: true);
+					npc.active = false;
+					npc.netUpdate = true;
+				}
+				return;
+			}
+
+			if (distToTown > ObserveDistance)
+			{
+				// Approach, but do not charge the town like a raid. This
+				// is a scout, not a wave.
+				Vector2 toward = anchor - npc.Center;
+				toward.Normalize();
+				Steer(npc, toward, 1.6f);
+			}
+			else
+			{
+				// In range: stop and watch. Damp movement so vanilla AI
+				// does not wander it into someone's house.
+				npc.velocity *= 0.9f;
+				if (++observeTimer >= ObserveTicks)
+					fleeing = true;
+			}
+		}
+
+		// Capped velocity bias. We nudge, vanilla drives. Speed stays near
+		// the enemy's own cruise so nothing looks possessed.
+		private static void Steer(NPC npc, Vector2 direction, float maxSpeed)
+		{
+			Vector2 desired = direction * maxSpeed;
+			npc.velocity = Vector2.Lerp(npc.velocity, desired, 0.08f);
+			if (npc.velocity.Length() > maxSpeed)
+				npc.velocity = Vector2.Normalize(npc.velocity) * maxSpeed;
+		}
+
+		public override void OnKill(NPC npc)
+		{
+			if (isProbe)
+				RecordOutcome(escaped: false);
+		}
+
+		private void RecordOutcome(bool escaped)
+		{
+			if (outcomeRecorded)
+				return;
+			outcomeRecorded = true;
+			DirectorSystem.RecordProbeOutcome(arc, escaped);
+			ModContent.GetInstance<global::Hysteria.Hysteria>().Logger.Info(
+				$"Probe from {arc} {(escaped ? "escaped" : "was killed")}");
+		}
+	}
+}

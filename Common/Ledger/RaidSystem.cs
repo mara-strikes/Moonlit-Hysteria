@@ -1,0 +1,693 @@
+using System;
+using System.Collections.Generic;
+using Hysteria.Common.Config;
+using Microsoft.Xna.Framework;
+using Terraria;
+using Terraria.Chat;
+using Terraria.DataStructures;
+using Terraria.ID;
+using Terraria.Localization;
+using Terraria.ModLoader;
+
+namespace Hysteria.Common.Ledger
+{
+	// Raids: one director, server-side. Composition, entry arc, and
+	// timing adapt from the ThreatLedger, capped and telegraphed the
+	// night before they bite. No griefing, ever: this system never
+	// touches a tile. Raids threaten players and town NPCs, not
+	// storage, wiring, or builds.
+	public class RaidSystem : ModSystem
+	{
+		private int tickTimer;
+		private int lastRaidDay = -100;
+		private int telegraphedDay = -100;
+		private Faction? scheduledFaction;
+		private EntryArc scheduledArc;
+
+		private readonly List<int> squad = new List<int>();
+		private int leaderIndex = -1;
+		private Faction activeFaction;
+		private Vector2 anchor;
+		private int squadSpawned;
+		private int squadKilled;
+		private int wavesLeft;
+		private int waveTimer;
+		private bool raidActive;
+		private bool retreating;
+
+		private static readonly string[] LeaderNames = {
+			"Ghorza", "Marn", "Skell", "Vess", "Torga", "Hask",
+			"Rill", "Odma", "Fenwick", "Sarka", "Bramm", "Ysolde"
+		};
+
+		// Vanilla seed pools by faction and role. The classifier chunk
+		// generalises this to modded enemies; until then raids use
+		// enemies we understand, ambient modded enemies are left alone.
+		private static readonly Dictionary<Faction, (int[] melee, int[] ranged, int[] flyer)> Pools =
+			new Dictionary<Faction, (int[], int[], int[])>
+		{
+			[Faction.Wilds] = (
+				new[] { NPCID.Zombie, NPCID.Skeleton, NPCID.GoblinPeon, NPCID.GoblinWarrior },
+				new[] { NPCID.SkeletonArcher, NPCID.GoblinArcher },
+				new[] { NPCID.DemonEye, NPCID.CaveBat }),
+			[Faction.Corruption] = (
+				new[] { NPCID.CorruptSlime, NPCID.Slimer },
+				new[] { NPCID.Corruptor },
+				new[] { NPCID.EaterofSouls }),
+			[Faction.Crimson] = (
+				new[] { NPCID.FaceMonster, NPCID.BloodCrawler, NPCID.Crimslime },
+				new[] { NPCID.BloodJelly },
+				new[] { NPCID.Crimera }),
+			[Faction.Jungle] = (
+				new[] { NPCID.ManEater, NPCID.Derpling },
+				new[] { NPCID.Hornet },
+				new[] { NPCID.JungleBat, NPCID.Hornet }),
+			[Faction.Snow] = (
+				new[] { NPCID.IceSlime, NPCID.SnowFlinx, NPCID.UndeadViking },
+				new[] { NPCID.SpikedIceSlime },
+				new[] { NPCID.IceBat }),
+			[Faction.Desert] = (
+				new[] { NPCID.SandSlime, NPCID.Antlion },
+				new[] { NPCID.Antlion },
+				new[] { NPCID.Vulture }),
+			[Faction.Ocean] = (
+				new[] { NPCID.Crab },
+				new[] { NPCID.Squid },
+				new[] { NPCID.Shark }),
+			[Faction.Underworld] = (
+				new[] { NPCID.LavaSlime },
+				new[] { NPCID.FireImp },
+				new[] { NPCID.Hellbat, NPCID.Demon }),
+			[Faction.Hallow] = (
+				new[] { NPCID.Unicorn, NPCID.IlluminantSlime },
+				new[] { NPCID.Gastropod },
+				new[] { NPCID.Pixie, NPCID.IlluminantBat }),
+			[Faction.Dungeon] = (
+				new[] { NPCID.AngryBones, NPCID.DungeonSlime },
+				new[] { NPCID.DarkCaster },
+				new[] { NPCID.CursedSkull })
+		};
+
+		public override void PostUpdateWorld()
+		{
+			if (Main.netMode == NetmodeID.MultiplayerClient)
+				return;
+			if (++tickTimer < 30)
+				return;
+			tickTimer = 0;
+
+			var config = ModContent.GetInstance<HysteriaServerConfig>();
+			if (config == null || config.Level == HysteriaLevel.Calm)
+				return;
+
+			ThreatLedger ledger = ThreatLedger.Instance;
+
+			// Dusk: decide tonight, telegraph it plainly. One night,
+			// one owner: blood moons, eclipses, invasions, and bosses
+			// already own their nights, we do not pile on.
+			if (Main.dayTime && Main.time > 47000 && telegraphedDay != ledger.DayCount)
+			{
+				telegraphedDay = ledger.DayCount;
+				scheduledFaction = DecideTonight(config, ledger);
+				if (scheduledFaction.HasValue)
+				{
+					scheduledArc = ledger.PreferredArc(scheduledFaction.Value);
+					Announce(TelegraphLine(scheduledFaction.Value, scheduledArc, ledger));
+				}
+			}
+
+			// Nightfall: the scheduled raid arrives.
+			if (!Main.dayTime && Main.time < 3600 && scheduledFaction.HasValue && !raidActive)
+			{
+				StartRaid(config, ledger, scheduledFaction.Value, scheduledArc);
+				scheduledFaction = null;
+			}
+
+			if (raidActive)
+				UpdateRaid(ledger);
+		}
+
+		private Faction? DecideTonight(HysteriaServerConfig config, ThreatLedger ledger)
+		{
+			if (Main.bloodMoon || Main.eclipse || Main.invasionType > 0 || AnyBossActive())
+				return null;
+
+			// Rest nights are guaranteed. Frequency scales with level,
+			// never below one clear night between raids.
+			int minGap = config.Level switch {
+				HysteriaLevel.Stirring => 3,
+				HysteriaLevel.Frenzy => 2,
+				_ => 1
+			};
+			if (ledger.DayCount - lastRaidDay < minGap)
+				return null;
+
+			// Attention gates raids. Quiet worlds get quiet nights.
+			float threshold = config.Level switch {
+				HysteriaLevel.Stirring => 45f,
+				HysteriaLevel.Frenzy => 30f,
+				_ => 18f
+			};
+			if (ledger.Attention < threshold)
+				return null;
+
+			// The faction with the biggest grudge against anyone present
+			// comes calling. Era gates who is organised enough to raid.
+			Faction? best = null;
+			float bestScore = 0f;
+			foreach (Faction faction in Enum.GetValues(typeof(Faction)))
+			{
+				if (!FactionAvailable(faction))
+					continue;
+				FactionMemory mem = ledger.Of(faction);
+				if (ledger.DayCount - mem.LastRaidDay < minGap)
+					continue;
+
+				float score = 10f + Main.rand.NextFloat(0f, 15f) - mem.Fear * 0.3f;
+				bool everyoneAtTruce = true;
+				bool anyonePresent = false;
+				for (int i = 0; i < Main.maxPlayers; i++)
+				{
+					Player player = Main.player[i];
+					if (player == null || !player.active || player.dead)
+						continue;
+					anyonePresent = true;
+					var hp = player.GetModPlayer<HysteriaPlayer>();
+					score += mem.GrudgeFor(hp.PlayerKey) * hp.TargetWeight;
+					if (!mem.IsAtTruce(hp.PlayerKey))
+						everyoneAtTruce = false;
+				}
+				if (!anyonePresent)
+					return null;
+				if (everyoneAtTruce)
+				{
+					MaybeLeaveGift(faction);
+					continue;
+				}
+				if (score > bestScore)
+				{
+					bestScore = score;
+					best = faction;
+				}
+			}
+			return best;
+		}
+
+		private static bool FactionAvailable(Faction faction)
+		{
+			Era era = ThreatLedger.CurrentEra();
+			switch (faction)
+			{
+				case Faction.Hallow:
+				case Faction.Underworld:
+					return Main.hardMode;
+				case Faction.Dungeon:
+					return NPC.downedBoss3;
+				case Faction.Corruption:
+					return WorldGen.crimson == false;
+				case Faction.Crimson:
+					return WorldGen.crimson;
+				default:
+					return era >= Era.PreBoss;
+			}
+		}
+
+		private static bool AnyBossActive()
+		{
+			for (int i = 0; i < Main.maxNPCs; i++)
+			{
+				NPC npc = Main.npc[i];
+				if (npc != null && npc.active && npc.boss)
+					return true;
+			}
+			return false;
+		}
+
+		// Town anchor from signals vanilla trusts: where town NPCs
+		// actually live. Nonsense layouts count. No town: world spawn.
+		public static Vector2 TownAnchor()
+		{
+			Vector2 sum = Vector2.Zero;
+			int count = 0;
+			for (int i = 0; i < Main.maxNPCs; i++)
+			{
+				NPC npc = Main.npc[i];
+				if (npc != null && npc.active && npc.townNPC)
+				{
+					sum += npc.Center;
+					count++;
+				}
+			}
+			if (count > 0)
+				return sum / count;
+			return new Vector2(Main.spawnTileX * 16f, Main.spawnTileY * 16f);
+		}
+
+		// Era-capped budget in composition points. Capability and
+		// per-player weights shift it inside the band; fear shrinks it.
+		private int RaidBudget(HysteriaServerConfig config, ThreatLedger ledger, Faction faction)
+		{
+			int eraBase = ThreatLedger.CurrentEra() switch {
+				Era.PreBoss => 8,
+				Era.Probing => 14,
+				Era.Hardmode => 24,
+				Era.PostPlantera => 34,
+				_ => 44
+			};
+			float levelMult = config.Level switch {
+				HysteriaLevel.Stirring => 0.8f,
+				HysteriaLevel.Frenzy => 1.15f,
+				_ => 1.4f
+			};
+
+			float playerShare = 0f;
+			float capability = 0f;
+			int present = 0;
+			for (int i = 0; i < Main.maxPlayers; i++)
+			{
+				Player player = Main.player[i];
+				if (player == null || !player.active)
+					continue;
+				var hp = player.GetModPlayer<HysteriaPlayer>();
+				playerShare += hp.TargetWeight;
+				capability += hp.Capability;
+				present++;
+			}
+			if (present == 0)
+				return 0;
+			capability /= present;
+			// Extra players add share, with diminishing returns, and a
+			// low-pressure player adds almost nothing. That is the point.
+			float shareMult = 0.6f + 0.4f * (float)Math.Sqrt(Math.Max(0.1f, playerShare));
+
+			FactionMemory mem = ledger.Of(faction);
+			float fearMult = 1f - Math.Min(0.4f, mem.Fear / 250f);
+
+			int budget = (int)(eraBase * levelMult * shareMult * capability * fearMult);
+			return MathHelper.Clamp(budget, 4, 90);
+		}
+
+		private void StartRaid(HysteriaServerConfig config, ThreatLedger ledger, Faction faction, EntryArc arc)
+		{
+			int budget = RaidBudget(config, ledger, faction);
+			if (budget <= 0)
+				return;
+
+			anchor = TownAnchor();
+			activeFaction = faction;
+			squad.Clear();
+			leaderIndex = -1;
+			squadSpawned = 0;
+			squadKilled = 0;
+			retreating = false;
+			raidActive = true;
+			lastRaidDay = ledger.DayCount;
+			ledger.Of(faction).LastRaidDay = ledger.DayCount;
+
+			// Two or three waves, so the night has a shape instead of
+			// one blob. Leader arrives with the first wave.
+			wavesLeft = budget > 26 ? 3 : 2;
+			waveTimer = 0;
+			SpawnWave(ledger, faction, arc, budget / wavesLeft, withLeader: true);
+			wavesLeft--;
+		}
+
+		private void SpawnWave(ThreatLedger ledger, Faction faction, EntryArc arc, int points, bool withLeader)
+		{
+			if (!Pools.TryGetValue(faction, out var pool))
+				pool = Pools[Faction.Wilds];
+			var (meleeKnob, rangedKnob, flyerKnob) = ledger.CompositionKnobs(faction);
+
+			// Base mix, shifted by the capped knobs. Melee 2pts,
+			// ranged 3pts, flyer 3pts, leader 6pts.
+			float meleeWeight = 0.5f * meleeKnob;
+			float rangedWeight = 0.3f * rangedKnob;
+			float flyerWeight = 0.2f * flyerKnob;
+			float totalWeight = meleeWeight + rangedWeight + flyerWeight;
+
+			if (withLeader)
+			{
+				int leaderType = pool.melee[Main.rand.Next(pool.melee.Length)];
+				leaderIndex = SpawnRaidNPC(ledger, faction, arc, leaderType, isLeader: true);
+				points -= 6;
+			}
+
+			int guard = 0;
+			while (points > 0 && guard++ < 60)
+			{
+				float roll = Main.rand.NextFloat() * totalWeight;
+				int type;
+				int cost;
+				if (roll < meleeWeight) { type = pool.melee[Main.rand.Next(pool.melee.Length)]; cost = 2; }
+				else if (roll < meleeWeight + rangedWeight) { type = pool.ranged[Main.rand.Next(pool.ranged.Length)]; cost = 3; }
+				else { type = pool.flyer[Main.rand.Next(pool.flyer.Length)]; cost = 3; }
+				if (cost > points && points < 3)
+					break;
+				SpawnRaidNPC(ledger, faction, arc, type, isLeader: false);
+				points -= cost;
+			}
+		}
+
+		private int SpawnRaidNPC(ThreatLedger ledger, Faction faction, EntryArc arc, int type, bool isLeader)
+		{
+			Vector2 pos = anchor + arc switch {
+				EntryArc.West => new Vector2(-950f, -120f),
+				EntryArc.East => new Vector2(950f, -120f),
+				EntryArc.Above => new Vector2(Main.rand.Next(-300, 300), -750f),
+				_ => new Vector2(Main.rand.Next(-300, 300), 750f)
+			};
+			pos.X += Main.rand.Next(-80, 80);
+			pos.Y += Main.rand.Next(-60, 60);
+
+			int index = NPC.NewNPC(new EntitySource_SpawnNPC(), (int)pos.X, (int)pos.Y, type);
+			if (index < 0 || index >= Main.maxNPCs)
+				return -1;
+			NPC npc = Main.npc[index];
+			var raid = npc.GetGlobalNPC<RaidNPC>();
+			raid.IsRaid = true;
+			raid.IsLeader = isLeader;
+			raid.Faction = faction;
+			raid.Anchor = anchor;
+			squad.Add(index);
+			squadSpawned++;
+
+			if (isLeader)
+				TagLeader(ledger, faction, npc);
+			npc.netUpdate = true;
+			return index;
+		}
+
+		// Nemesis-lite tagging: a returning name if the faction has one,
+		// a fresh name if not. Slightly bigger, tougher, same damage.
+		// The fantasy is recognition, not a stat wall.
+		private void TagLeader(ThreatLedger ledger, Faction faction, NPC npc)
+		{
+			LeaderRecord leader = ledger.Of(faction).Leader;
+			if (!leader.Alive || string.IsNullOrEmpty(leader.Name))
+			{
+				leader.Name = LeaderNames[Main.rand.Next(LeaderNames.Length)];
+				leader.Scars = 0;
+				leader.RaidsSurvived = 0;
+				leader.Alive = true;
+			}
+			npc.GivenName = leader.Scars > 0
+				? $"{leader.Name} the Scarred"
+				: leader.Name;
+			npc.scale *= 1.15f;
+			npc.lifeMax = (int)(npc.lifeMax * 1.5f);
+			npc.life = npc.lifeMax;
+			npc.knockBackResist = Math.Max(npc.knockBackResist, 0.5f);
+
+			if (!string.IsNullOrEmpty(leader.GrudgePlayerKey))
+				Announce($"{leader.Name} is back, and still has it in for {leader.GrudgePlayerKey}.");
+		}
+
+		private void UpdateRaid(ThreatLedger ledger)
+		{
+			int alive = 0;
+			bool leaderAlive = false;
+			foreach (int index in squad)
+			{
+				NPC npc = Main.npc[index];
+				if (npc != null && npc.active && npc.life > 0)
+				{
+					alive++;
+					if (index == leaderIndex)
+						leaderAlive = true;
+				}
+			}
+
+			if (wavesLeft > 0 && --waveTimer <= 0)
+			{
+				waveTimer = 60 * 25;
+				int budget = RaidBudget(ModContent.GetInstance<HysteriaServerConfig>(), ledger, activeFaction);
+				SpawnWave(ledger, activeFaction, ledger.PreferredArc(activeFaction),
+					Math.Max(6, budget / 3), withLeader: false);
+				wavesLeft--;
+				return;
+			}
+
+			// Morale: leader dead or squad mauled, the rest break and
+			// run. Fleeing is information: the fight is won, and what
+			// escapes carries the memory home.
+			if (!retreating && squadSpawned >= 4
+				&& (!leaderAlive || alive <= squadSpawned * 0.35f))
+			{
+				retreating = true;
+				foreach (int index in squad)
+				{
+					NPC npc = Main.npc[index];
+					if (npc != null && npc.active)
+						npc.GetGlobalNPC<RaidNPC>().Retreating = true;
+				}
+				Announce("They are breaking off. Whatever gets away will remember this.");
+			}
+
+			if (alive == 0 && wavesLeft <= 0)
+				EndRaid(ledger);
+		}
+
+		private void EndRaid(ThreatLedger ledger)
+		{
+			raidActive = false;
+			FactionMemory mem = ledger.Of(activeFaction);
+			bool leaderEscaped = leaderIndex >= 0
+				&& Main.npc[leaderIndex] != null
+				&& Main.npc[leaderIndex].active;
+
+			if (leaderEscaped)
+			{
+				// The leader lives, scarred, holding a grudge against
+				// whoever mauled the squad hardest.
+				mem.Leader.Alive = true;
+				mem.Leader.Scars++;
+				mem.Leader.RaidsSurvived++;
+				string worst = null;
+				float worstGrudge = 0f;
+				foreach (var pair in mem.Grudge)
+				{
+					if (pair.Value > worstGrudge)
+					{
+						worstGrudge = pair.Value;
+						worst = pair.Key;
+					}
+				}
+				if (worst != null)
+					mem.Leader.GrudgePlayerKey = worst;
+				Main.npc[leaderIndex].active = false;
+			}
+
+			// A defended town pays out. Raids are a loop, not a tax.
+			if (squadKilled >= Math.Max(2, squadSpawned / 2))
+			{
+				int coins = 2000 + squadKilled * 350;
+				bool marked = false;
+				for (int i = 0; i < Main.maxPlayers; i++)
+				{
+					Player player = Main.player[i];
+					if (player != null && player.active
+						&& player.GetModPlayer<HysteriaPlayer>().ChallengeMark)
+						marked = true;
+				}
+				if (marked)
+					coins = (int)(coins * 1.5f);
+				Item.NewItem(new EntitySource_Misc("HysteriaRaidReward"),
+					anchor, ItemID.GoldCoin, Math.Max(1, coins / 10000));
+				Announce("The town held. They left in a hurry, and left coin behind.");
+			}
+
+			ledger.AddAttention(-25f);
+			squad.Clear();
+			leaderIndex = -1;
+		}
+
+		private void MaybeLeaveGift(Faction faction)
+		{
+			// Truce has texture: occasionally there is something at the
+			// town edge in the morning, like a cat leaving a dead bird.
+			if (Main.rand.NextFloat() > 0.25f)
+				return;
+			Vector2 pos = TownAnchor() + new Vector2(Main.rand.Next(-200, 200), -40f);
+			Item.NewItem(new EntitySource_Misc("HysteriaTruceGift"), pos, ItemID.GoldCoin, Main.rand.Next(1, 4));
+			Announce("Something was left at the edge of town. A gift, apparently.");
+		}
+
+		private string TelegraphLine(Faction faction, EntryArc arc, ThreatLedger ledger)
+		{
+			string who = faction switch {
+				Faction.Wilds => "Something out in the wilds",
+				Faction.Corruption => "The corruption",
+				Faction.Crimson => "The crimson",
+				Faction.Jungle => "The jungle",
+				Faction.Snow => "Things from the snow",
+				Faction.Desert => "Things from the desert",
+				Faction.Ocean => "Things from the ocean",
+				Faction.Underworld => "Things from below",
+				Faction.Hallow => "The hallow",
+				_ => "The dungeon"
+			};
+			string where = arc switch {
+				EntryArc.West => "from the west",
+				EntryArc.East => "from the east",
+				EntryArc.Above => "from above",
+				_ => "from below"
+			};
+			string line = $"{who} is coming {where} tonight.";
+			string hint = ledger.AdaptationHint(faction);
+			if (hint != null)
+				line += " " + hint;
+			return line;
+		}
+
+		internal static void Announce(string line)
+		{
+			if (Main.netMode == NetmodeID.SinglePlayer)
+				Main.NewText(line, 255, 220, 160);
+			else if (Main.netMode == NetmodeID.Server)
+				ChatHelper.BroadcastChatMessage(NetworkText.FromLiteral(line), new Color(255, 220, 160));
+		}
+
+		internal void NoteSquadKill()
+		{
+			squadKilled++;
+		}
+	}
+
+	// Raid squad behaviour plus the kill bookkeeping that feeds the
+	// ledger. Steer, don't drive: capped velocity bias in PostAI,
+	// vanilla AI keeps the wheel, npc.ai[] is never written.
+	public class RaidNPC : GlobalNPC
+	{
+		public override bool InstancePerEntity => true;
+
+		public bool IsRaid;
+		public bool IsLeader;
+		public bool Retreating;
+		public Faction Faction = Faction.Wilds;
+
+		internal Vector2 Anchor;
+		private string lastHitterKey;
+		private DamageClass lastDamageClass;
+		private int retargetTimer;
+
+		public override void PostAI(NPC npc)
+		{
+			if (!IsRaid || npc.boss)
+				return;
+
+			if (Retreating)
+			{
+				Vector2 away = npc.Center - Anchor;
+				if (away.LengthSquared() < 1f)
+					away = new Vector2(npc.direction, -0.3f);
+				away.Normalize();
+				Vector2 desired = away * Math.Max(3f, npc.velocity.Length());
+				npc.velocity = Vector2.Lerp(npc.velocity, desired, 0.08f);
+				// Clean despawn once clear of town. No chase across the map.
+				if (Vector2.DistanceSquared(npc.Center, Anchor) > 2200f * 2200f)
+					npc.active = false;
+				return;
+			}
+
+			// Target preference bends toward high-pressure and marked
+			// players, away from grace and idle farmers. Re-rolled on a
+			// timer, weighted, never a hard lock.
+			if (++retargetTimer >= 120)
+			{
+				retargetTimer = 0;
+				int pick = PickTarget(npc);
+				if (pick >= 0)
+					npc.target = pick;
+			}
+		}
+
+		private int PickTarget(NPC npc)
+		{
+			float total = 0f;
+			float[] weights = new float[Main.maxPlayers];
+			for (int i = 0; i < Main.maxPlayers; i++)
+			{
+				Player player = Main.player[i];
+				if (player == null || !player.active || player.dead)
+					continue;
+				var hp = player.GetModPlayer<HysteriaPlayer>();
+				float weight = hp.TargetWeight;
+				// A leader with a grudge prefers that player. Personal.
+				if (IsLeader)
+				{
+					string grudge = ThreatLedger.Instance.Of(Faction).Leader.GrudgePlayerKey;
+					if (!string.IsNullOrEmpty(grudge) && grudge == hp.PlayerKey)
+						weight *= 2f;
+				}
+				// Distance still matters; they are not teleporting.
+				float dist = Vector2.Distance(npc.Center, player.Center);
+				weight *= 1200f / (1200f + dist);
+				weights[i] = weight;
+				total += weight;
+			}
+			if (total <= 0f)
+				return -1;
+			float roll = Main.rand.NextFloat() * total;
+			for (int i = 0; i < Main.maxPlayers; i++)
+			{
+				roll -= weights[i];
+				if (roll <= 0f && weights[i] > 0f)
+					return i;
+			}
+			return -1;
+		}
+
+		public override void OnHitByItem(NPC npc, Player player, Item item, NPC.HitInfo hit, int damageDone)
+		{
+			lastHitterKey = player.name;
+			lastDamageClass = item.DamageType;
+		}
+
+		public override void OnHitByProjectile(NPC npc, Projectile projectile, NPC.HitInfo hit, int damageDone)
+		{
+			if (projectile.owner >= 0 && projectile.owner < Main.maxPlayers)
+			{
+				Player owner = Main.player[projectile.owner];
+				if (owner != null && owner.active)
+				{
+					lastHitterKey = owner.name;
+					lastDamageClass = projectile.DamageType;
+				}
+			}
+		}
+
+		public override void OnKill(NPC npc)
+		{
+			if (Main.netMode == NetmodeID.MultiplayerClient)
+				return;
+			if (npc.boss || npc.friendly || npc.townNPC || npc.lifeMax <= 5)
+				return;
+
+			ThreatLedger ledger = ThreatLedger.Instance;
+			Faction faction = IsRaid ? Faction : ThreatLedger.FactionForNPC(npc);
+			bool environmental = lastHitterKey == null && npc.lavaWet;
+
+			if (lastHitterKey != null || environmental)
+			{
+				ledger.RecordKill(faction, lastHitterKey ?? "", lastDamageClass, environmental);
+				ledger.AddAttention(IsRaid ? 0.4f : 0.15f);
+			}
+
+			if (IsRaid)
+			{
+				ModContent.GetInstance<RaidSystem>()?.NoteSquadKill();
+				if (IsLeader)
+				{
+					FactionMemory mem = ledger.Of(faction);
+					mem.Leader.Alive = false;
+					mem.Fear = Math.Min(100f, mem.Fear + 25f);
+					string name = string.IsNullOrEmpty(mem.Leader.Name) ? "Their leader" : mem.Leader.Name;
+					RaidSystem.Announce($"{name} is dead. The rest have lost their nerve.");
+					mem.Leader.Name = "";
+					mem.Leader.GrudgePlayerKey = "";
+					mem.Leader.Scars = 0;
+				}
+			}
+		}
+	}
+}
