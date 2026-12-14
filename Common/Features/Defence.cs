@@ -46,7 +46,18 @@ namespace Hysteria.Common.Features
 		private int scanTimer;
 		private bool raidWasActive;
 		private bool boughtOff;
-		private readonly List<Point> barricadedDoors = new List<Point>();
+		private struct BarricadedDoor
+		{
+			public Point Origin;
+			// Exact original TileFrameX/Y for all six open-door
+			// cells, row-major (x-major). Style and swing direction
+			// live in these frames; reconstructing them from zero
+			// loses both.
+			public short[] FrameX;
+			public short[] FrameY;
+			public short ClosedFrameX;
+		}
+		private readonly List<BarricadedDoor> barricadedDoors = new List<BarricadedDoor>();
 		private readonly List<Point> beacons = new List<Point>();
 
 		// Scan box around the anchor, in tiles. Generous, because
@@ -258,6 +269,21 @@ namespace Hysteria.Common.Features
 					if (!seen.Add(origin))
 						continue;
 					short styleFrameX = (short)(tile.TileFrameX / 36 * 36);
+					var record = new BarricadedDoor {
+						Origin = origin,
+						FrameX = new short[6],
+						FrameY = new short[6],
+						ClosedFrameX = styleFrameX
+					};
+					int cell = 0;
+					for (int xx = left; xx <= left + 1; xx++)
+						for (int yy = top; yy <= top + 2; yy++)
+						{
+							Tile orig = Main.tile[xx, yy];
+							record.FrameX[cell] = orig.TileFrameX;
+							record.FrameY[cell] = orig.TileFrameY;
+							cell++;
+						}
 					for (int xx = left; xx <= left + 1; xx++)
 						for (int yy = top; yy <= top + 2; yy++)
 							Main.tile[xx, yy].ClearTile();
@@ -268,7 +294,9 @@ namespace Hysteria.Common.Features
 						dt.TileFrameX = styleFrameX;
 						dt.TileFrameY = (short)((yy - top) * 18);
 					}
-					barricadedDoors.Add(origin);
+					barricadedDoors.Add(record);
+					if (Main.netMode == NetmodeID.Server)
+						NetMessage.SendTileSquare(-1, left, top, 2, 3);
 				}
 			}
 			if (barricadedDoors.Count > 0)
@@ -277,23 +305,42 @@ namespace Hysteria.Common.Features
 
 		private void RestoreDoors()
 		{
-			foreach (Point door in barricadedDoors)
+			foreach (BarricadedDoor door in barricadedDoors)
 			{
-				Tile top = Main.tile[door.X, door.Y];
-				if (top == null || !top.HasTile
-					|| top.TileType != TileID.ClosedDoor)
+				// Skip restoration entirely if any destination cell
+				// changed since barricading: a block placed in the
+				// vacated swing column is the player's build now,
+				// and overwriting it is grief. Closed column must
+				// still be our closed door, swing column must
+				// still be empty.
+				bool unchanged = true;
+				for (int yy = door.Origin.Y; yy <= door.Origin.Y + 2 && unchanged; yy++)
+				{
+					Tile closed = Main.tile[door.Origin.X, yy];
+					Tile swing = Main.tile[door.Origin.X + 1, yy];
+					if (closed == null || !closed.HasTile
+						|| closed.TileType != TileID.ClosedDoor
+						|| closed.TileFrameX != door.ClosedFrameX
+						|| closed.TileFrameY != (short)((yy - door.Origin.Y) * 18)
+						|| swing == null || swing.HasTile)
+						unchanged = false;
+				}
+				if (!unchanged)
 					continue;
-				short styleFrameX = top.TileFrameX;
-				for (int yy = door.Y; yy <= door.Y + 2; yy++)
-					Main.tile[door.X, yy].ClearTile();
-				for (int xx = door.X; xx <= door.X + 1; xx++)
-					for (int yy = door.Y; yy <= door.Y + 2; yy++)
+				for (int yy = door.Origin.Y; yy <= door.Origin.Y + 2; yy++)
+					Main.tile[door.Origin.X, yy].ClearTile();
+				int cell = 0;
+				for (int xx = door.Origin.X; xx <= door.Origin.X + 1; xx++)
+					for (int yy = door.Origin.Y; yy <= door.Origin.Y + 2; yy++)
 					{
 						Tile dt = Main.tile[xx, yy];
 						dt.ResetToType(TileID.OpenDoor);
-						dt.TileFrameX = (short)(styleFrameX + (xx - door.X) * 18);
-						dt.TileFrameY = (short)((yy - door.Y) * 18);
+						dt.TileFrameX = door.FrameX[cell];
+						dt.TileFrameY = door.FrameY[cell];
+						cell++;
 					}
+				if (Main.netMode == NetmodeID.Server)
+					NetMessage.SendTileSquare(-1, door.Origin.X, door.Origin.Y, 2, 3);
 			}
 			barricadedDoors.Clear();
 		}

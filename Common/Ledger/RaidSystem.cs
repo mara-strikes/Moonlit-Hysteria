@@ -37,6 +37,7 @@ namespace Hysteria.Common.Ledger
 		private int waveTimer;
 		private bool raidActive;
 		private bool retreating;
+		private bool leaderEscapedPending;
 
 		private static readonly string[] LeaderNames = {
 			"Ghorza", "Marn", "Skell", "Vess", "Torga", "Hask",
@@ -91,6 +92,55 @@ namespace Hysteria.Common.Ledger
 				new[] { NPCID.CursedSkull })
 		};
 
+		// Transient raid state must not leak between worlds: a raid
+		// or forecast from world A is meaningless in world B, and a
+		// stale lastRaidDay against B's younger DayCount would
+		// suppress raids there for days.
+		public override void ClearWorld()
+		{
+			ResetTransient();
+			lastRaidDay = -100;
+		}
+
+		public override void OnWorldUnload()
+		{
+			ResetTransient();
+			lastRaidDay = -100;
+		}
+
+		private void ResetTransient()
+		{
+			tickTimer = 0;
+			telegraphedDay = -100;
+			scheduledFaction = null;
+			squad.Clear();
+			leaderNpc = null;
+			anchor = Vector2.Zero;
+			squadSpawned = 0;
+			squadKilled = 0;
+			wavesLeft = 0;
+			waveTimer = 0;
+			raidActive = false;
+			retreating = false;
+			leaderEscapedPending = false;
+		}
+
+		// LoadWorldData has already restored the ledger by now, so
+		// the global cooldown resumes from this world's own history:
+		// the most recent faction raid day. Reloading a world during
+		// cooldown keeps the cooldown; a fresh world starts clear.
+		public override void OnWorldLoad()
+		{
+			ResetTransient();
+			lastRaidDay = -100;
+			ThreatLedger ledger = ThreatLedger.Instance;
+			if (ledger?.Factions != null)
+			{
+				foreach (FactionMemory mem in ledger.Factions.Values)
+					lastRaidDay = Math.Max(lastRaidDay, mem.LastRaidDay);
+			}
+		}
+
 		public override void PostUpdateWorld()
 		{
 			if (Main.netMode == NetmodeID.MultiplayerClient)
@@ -122,8 +172,18 @@ namespace Hysteria.Common.Ledger
 			// Nightfall: the scheduled raid arrives.
 			if (!Main.dayTime && Main.time < 3600 && scheduledFaction.HasValue && !raidActive)
 			{
-				StartRaid(config, ledger, scheduledFaction.Value, scheduledArc);
-				scheduledFaction = null;
+				// Recheck exclusions at nightfall: a blood moon,
+				// eclipse, invasion, or boss that started after
+				// the dusk forecast owns the night. Cancel
+				// without consuming raid cooldown (lastRaidDay
+				// is only set in StartRaid) and without rewards.
+				if (NightExcluded())
+					scheduledFaction = null;
+				else
+				{
+					StartRaid(config, ledger, scheduledFaction.Value, scheduledArc);
+					scheduledFaction = null;
+				}
 			}
 
 			if (raidActive)
@@ -132,15 +192,18 @@ namespace Hysteria.Common.Ledger
 
 		private Faction? DecideTonight(HysteriaServerConfig config, ThreatLedger ledger)
 		{
-			if (Main.bloodMoon || Main.eclipse || Main.invasionType > 0 || AnyBossActive())
+			if (NightExcluded())
 				return null;
 
 			// Rest nights are guaranteed. Frequency scales with level,
 			// never below one clear night between raids.
+			// DayCount increments once at dawn, so a gap of 2 is the
+			// minimum that guarantees one full clear night between
+			// raid nights at every level, Hysteria included.
 			int minGap = config.Level switch {
-				HysteriaLevel.Stirring => 3,
-				HysteriaLevel.Frenzy => 2,
-				_ => 1
+				HysteriaLevel.Stirring => 4,
+				HysteriaLevel.Frenzy => 3,
+				_ => 2
 			};
 			if (ledger.DayCount - lastRaidDay < minGap)
 				return null;
@@ -213,6 +276,14 @@ namespace Hysteria.Common.Ledger
 				default:
 					return era >= Era.PreBoss;
 			}
+		}
+
+		// One night, one owner. Shared by dusk scheduling and
+		// nightfall launch so the two can never disagree.
+		private static bool NightExcluded()
+		{
+			return Main.bloodMoon || Main.eclipse
+				|| Main.invasionType > 0 || AnyBossActive();
 		}
 
 		private static bool AnyBossActive()
@@ -306,6 +377,7 @@ namespace Hysteria.Common.Ledger
 			squadSpawned = 0;
 			squadKilled = 0;
 			retreating = false;
+			leaderEscapedPending = false;
 			raidActive = true;
 			lastRaidDay = ledger.DayCount;
 			ledger.Of(faction).LastRaidDay = ledger.DayCount;
@@ -313,7 +385,7 @@ namespace Hysteria.Common.Ledger
 			// Two or three waves, so the night has a shape instead of
 			// one blob. Leader arrives with the first wave.
 			wavesLeft = budget > 26 ? 3 : 2;
-			waveTimer = 0;
+			waveTimer = 25; // ~12.5s before wave two, same as later waves
 			SpawnWave(ledger, faction, arc, budget / wavesLeft, withLeader: true);
 			wavesLeft--;
 		}
@@ -496,9 +568,14 @@ namespace Hysteria.Common.Ledger
 		{
 			raidActive = false;
 			FactionMemory mem = ledger.Of(activeFaction);
-			bool leaderEscaped = leaderNpc != null
-				&& leaderNpc.active
-				&& leaderNpc.GetGlobalNPC<RaidNPC>().IsLeader;
+			// Escape is recorded explicitly at retreat despawn
+			// (NoteLeaderEscaped) because EndRaid only runs once
+			// no squad member is live, by which time an escaped
+			// leader is long inactive. Consumed exactly once.
+			bool leaderEscaped = leaderEscapedPending
+				|| (leaderNpc != null && leaderNpc.active
+					&& leaderNpc.GetGlobalNPC<RaidNPC>().IsLeader);
+			leaderEscapedPending = false;
 
 			if (leaderEscaped)
 			{
@@ -519,7 +596,8 @@ namespace Hysteria.Common.Ledger
 				}
 				if (worst != null)
 					mem.Leader.GrudgePlayerKey = worst;
-				leaderNpc.active = false;
+				if (leaderNpc != null)
+					leaderNpc.active = false;
 			}
 
 			// A defended town pays out. Raids are a loop, not a tax.
@@ -598,6 +676,19 @@ namespace Hysteria.Common.Ledger
 		{
 			squadKilled++;
 		}
+
+		internal void NoteLeaderEscaped()
+		{
+			if (raidActive)
+				leaderEscapedPending = true;
+		}
+
+		internal void NoteLeaderDied()
+		{
+			// Killed during retreat: no survival credit, even if
+			// an escape was somehow already recorded.
+			leaderEscapedPending = false;
+		}
 	}
 
 	// Raid squad behaviour plus the kill bookkeeping that feeds the
@@ -671,7 +762,11 @@ namespace Hysteria.Common.Ledger
 				// survivor must not block EndRaid forever.
 				if (Vector2.DistanceSquared(npc.Center, Anchor) > 1600f * 1600f
 					|| retreatTicks > 60 * 20)
+				{
+					if (IsLeader)
+						ModContent.GetInstance<RaidSystem>()?.NoteLeaderEscaped();
 					npc.active = false;
+				}
 				return;
 			}
 
@@ -785,6 +880,7 @@ namespace Hysteria.Common.Ledger
 					mem.Leader.Name = "";
 					mem.Leader.GrudgePlayerKey = "";
 					mem.Leader.Scars = 0;
+					ModContent.GetInstance<RaidSystem>()?.NoteLeaderDied();
 				}
 			}
 		}

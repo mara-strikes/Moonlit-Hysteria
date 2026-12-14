@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using Hysteria.Common.Ledger;
+using Terraria;
 using Terraria.ModLoader.Config;
 
 namespace Hysteria.Common.Config
@@ -17,6 +19,16 @@ namespace Hysteria.Common.Config
 
 		[DefaultValue(Chattiness.Vanilla)]
 		public Chattiness ChattinessLevel;
+
+		// Slider moves apply to the local player immediately, not on
+		// next world entry. SendClientChanges picks the difference
+		// up against the client clone and syncs it to the server.
+		public override void OnChanged()
+		{
+			if (Main.LocalPlayer != null && Main.LocalPlayer.active)
+				Main.LocalPlayer.GetModPlayer<HysteriaPlayer>()
+					.ApplyPersonalPressure(PersonalPressure);
+		}
 	}
 
 	public enum Chattiness

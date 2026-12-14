@@ -20,9 +20,13 @@ namespace Hysteria.Common.Ledger
 		public int PersonalPressure { get; private set; } = 100;
 
 		// Opt-in challenge mark: scouts track you, leaders focus you,
-		// raid rewards improve. Set from the slider at the top end or
-		// toggled by other systems; persisted per character.
-		public bool ChallengeMark { get; private set; }
+		// raid rewards improve. Two separate sources, never conflated:
+		// a manual opt-in toggled by other systems (persisted per
+		// character) and a slider-derived mark that exists only while
+		// PersonalPressure sits at the top end. Lowering the slider
+		// removes the derived mark immediately; it never sticks.
+		public bool ManualChallengeMark { get; private set; }
+		public bool ChallengeMark => ManualChallengeMark || PersonalPressure >= 170;
 
 		// Grace after death: squads deprioritise you while you get
 		// back on your feet. Ticks remaining.
@@ -78,13 +82,21 @@ namespace Hysteria.Common.Ledger
 			var config = ModContent.GetInstance<HysteriaClientConfig>();
 			if (config != null)
 				PersonalPressure = Math.Clamp(config.PersonalPressure, 0, 200);
-			if (PersonalPressure >= 170)
-				ChallengeMark = true;
+		}
+
+		// Called when the client config slider moves mid-session
+		// (HysteriaClientConfig.OnChanged), so pressure changes apply
+		// immediately instead of waiting for re-entry. The derived
+		// challenge mark follows the slider both ways. Sync rides
+		// SendClientChanges, which compares against the client clone.
+		public void ApplyPersonalPressure(int pressure)
+		{
+			PersonalPressure = Math.Clamp(pressure, 0, 200);
 		}
 
 		public void SetChallengeMark(bool marked)
 		{
-			ChallengeMark = marked;
+			ManualChallengeMark = marked;
 			if (Main.netMode == NetmodeID.MultiplayerClient && Main.myPlayer == Player.whoAmI)
 				SendSync(toWho: -1, fromWho: Player.whoAmI);
 		}
@@ -124,12 +136,16 @@ namespace Hysteria.Common.Ledger
 
 		public override void SaveData(TagCompound tag)
 		{
-			tag["challengeMark"] = ChallengeMark;
+			tag["manualChallengeMark"] = ManualChallengeMark;
 		}
 
 		public override void LoadData(TagCompound tag)
 		{
-			ChallengeMark = tag.GetBool("challengeMark");
+			// Migrate the old single flag as a manual opt-in; the
+			// slider-derived part is recomputed from pressure anyway.
+			ManualChallengeMark = tag.ContainsKey("manualChallengeMark")
+				? tag.GetBool("manualChallengeMark")
+				: tag.GetBool("challengeMark");
 		}
 
 		// ---- sync --------------------------------------------------------
@@ -149,14 +165,14 @@ namespace Hysteria.Common.Ledger
 		{
 			var clone = (HysteriaPlayer)targetCopy;
 			clone.PersonalPressure = PersonalPressure;
-			clone.ChallengeMark = ChallengeMark;
+			clone.ManualChallengeMark = ManualChallengeMark;
 		}
 
 		public override void SendClientChanges(ModPlayer clientPlayer)
 		{
 			var clone = (HysteriaPlayer)clientPlayer;
 			if (clone.PersonalPressure != PersonalPressure
-				|| clone.ChallengeMark != ChallengeMark)
+				|| clone.ManualChallengeMark != ManualChallengeMark)
 			{
 				SendSync(toWho: -1, fromWho: Player.whoAmI);
 			}
@@ -170,7 +186,7 @@ namespace Hysteria.Common.Ledger
 			packet.Write(SyncPacketId);
 			packet.Write((byte)Player.whoAmI);
 			packet.Write((short)PersonalPressure);
-			packet.Write(ChallengeMark);
+			packet.Write(ManualChallengeMark);
 			packet.Send(toWho, fromWho);
 		}
 
@@ -186,7 +202,7 @@ namespace Hysteria.Common.Ledger
 				return;
 			var hp = player.GetModPlayer<HysteriaPlayer>();
 			hp.PersonalPressure = Math.Clamp(pressure, 0, 200);
-			hp.ChallengeMark = mark;
+			hp.ManualChallengeMark = mark;
 
 			// Server relays so every client agrees on targeting weights.
 			if (Main.netMode == NetmodeID.Server)

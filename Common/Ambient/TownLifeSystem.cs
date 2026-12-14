@@ -3,6 +3,7 @@ using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.ID;
 using Terraria.ModLoader;
+using Hysteria.Common.Systems;
 
 namespace Hysteria.Common.Ambient
 {
@@ -58,7 +59,7 @@ namespace Hysteria.Common.Ambient
 			if (_externalAlertTicks > 0)
 				_externalAlertTicks--;
 
-			if (Main.GameUpdateCount % ScanInterval != 0)
+			if (!PerfSystem.AmbientDue(ScanInterval))
 			{
 				// Alert state still needs its linger countdown between scans.
 				if (!IsAlert && _externalAlertTicks > 0)

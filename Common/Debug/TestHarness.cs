@@ -9,6 +9,7 @@ using Hysteria.Common.Config;
 using Hysteria.Common.Ledger;
 using Hysteria.Common.Systems;
 using Hysteria.Common.Features;
+using Hysteria.Common.NPCs;
 
 namespace Hysteria.Common.Debug
 {
@@ -20,6 +21,7 @@ namespace Hysteria.Common.Debug
 	{
 		private static string Layout =>
 			Environment.GetEnvironmentVariable("HYSTEST_LAYOUT") ?? "shoebox";
+		private static bool PerfMode => Environment.GetEnvironmentVariable("HYSTEST_PERF") == "1";
 		private static bool TdMode =>
 			Environment.GetEnvironmentVariable("HYSTEST_TD") == "1";
 		private static readonly System.Collections.Generic.List<(int x,int y)> TdDoors = new();
@@ -276,6 +278,27 @@ namespace Hysteria.Common.Debug
 			}
 			TownAnchor.Refresh();
 			Log($"town hasTown={TownAnchor.HasTown} housed={TownAnchor.HousedNpcCount} anchorWorld={TownAnchor.AnchorWorld} raidAnchor={RaidSystem.TownAnchor()}");
+
+
+			if (PerfMode)
+			{
+				for (int k = 0; k < 150; k++)
+				{
+					int i = NPC.NewNPC(new EntitySource_Misc("hystest"), ax * 16 + (k % 30 - 15) * 32, ay * 16 - 64, NPCID.Zombie);
+					if (i >= 0 && i < Main.maxNPCs)
+					{
+						Main.npc[i].despawnEncouraged = false;
+						SteerGlobalNPC.SetSteer(Main.npc[i], SteerMode.BiasToward, anchor, 0.3f, 100000);
+					}
+				}
+				var sw = System.Diagnostics.Stopwatch.StartNew();
+				Step(600);
+				sw.Stop();
+				Log($"perf npcs=150 ticks=600 totalMs={sw.ElapsedMilliseconds} msPerTick={sw.ElapsedMilliseconds / 600.0:F3}");
+				sw.Restart(); Step(600); sw.Stop();
+				Log($"perf2 totalMs={sw.ElapsedMilliseconds} msPerTick={sw.ElapsedMilliseconds / 600.0:F3} frameEma={PerfSystem.FrameMsEma:F2} degraded={PerfSystem.Degraded}");
+				return;
+			}
 
 			DirectorSystem.AddAttention(40f);
 			ThreatLedger.Instance.AddAttention(200f);

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Hysteria.Common.Config;
+using Hysteria.Common.Systems;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.ID;
@@ -197,7 +198,7 @@ namespace Hysteria.Common.Ambient
 				return;
 			if (_externalTicks > 0)
 				_externalTicks--;
-			if (Main.GameUpdateCount % RefreshInterval != 0)
+			if (!PerfSystem.AmbientDue(RefreshInterval))
 				return;
 
 			_hasThreat = false;

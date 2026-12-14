@@ -54,18 +54,26 @@ namespace Hysteria.Common.Features
 
 			// Nightfall collection, once per night.
 			if (!collectedTonight && Main.time < 3600)
-			{
-				collectedTonight = true;
-				CollectTribute();
-			}
+				collectedTonight = CollectTribute();
 		}
 
-		private void CollectTribute()
+		// Returns true when tonight is settled (collected, or nothing
+		// to collect). False leaves every stack untouched and retries
+		// next tick: coins are never removed before a living donor
+		// exists to receive the credit.
+		private bool CollectTribute()
 		{
 			Vector2 anchor = RaidSystem.TownAnchor();
-			long totalCopper = 0;
-			int stacks = 0;
 
+			// Resolve the donor first. All players dead: leave the
+			// offering exactly where it lies.
+			Player donor = NearestPlayer(anchor);
+			if (donor == null)
+				return false;
+
+			// Gather eligible stacks without mutating anything.
+			var stacks = new System.Collections.Generic.List<int>();
+			long totalCopper = 0;
 			for (int i = 0; i < Main.maxItems; i++)
 			{
 				Item item = Main.item[i];
@@ -76,29 +84,23 @@ namespace Hysteria.Common.Features
 					continue;
 				if (Vector2.Distance(item.Center, anchor) > BeaconRadiusPixels)
 					continue;
+				stacks.Add(i);
 				totalCopper += value;
-				stacks++;
-				item.active = false;
+			}
+			if (totalCopper <= 0 || stacks.Count == 0)
+				return true;
+
+			// Donor and offering both confirmed: now mutate, once.
+			foreach (int i in stacks)
+			{
+				Main.item[i].active = false;
 				if (Main.netMode == NetmodeID.Server)
 					NetMessage.SendData(MessageID.SyncItem, -1, -1, null, i);
 			}
 
-			if (totalCopper <= 0 || stacks == 0)
-				return;
-
 			ThreatLedger ledger = ThreatLedger.Instance;
-
-			// Credit goes to whoever left it: the nearest active
-			// player to the anchor. In multiplayer this is a guess,
-			// and a fair one; tribute is a town act.
-			Player donor = NearestPlayer(anchor);
-			if (donor == null)
-				return;
 			string donorKey = donor.GetModPlayer<HysteriaPlayer>().PlayerKey;
 
-			// The faction with the biggest grudge against the donor
-			// collects. No grudge anywhere: the Wilds take it, and
-			// it still counts for a little goodwill.
 			Faction collector = Faction.Wilds;
 			float worstGrudge = 0f;
 			foreach (Faction faction in Enum.GetValues(typeof(Faction)))
@@ -119,6 +121,7 @@ namespace Hysteria.Common.Features
 				Announce("The tribute is gone by morning. Whatever took it seems satisfied, for now.");
 			else
 				Announce("The coins left by the town are gone. Someone collected.");
+			return true;
 		}
 
 		private void MaybeDawnGift()
