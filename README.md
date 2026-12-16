@@ -30,6 +30,14 @@ A watcher that gets away draws a little more attention to your town. You might g
 
 Most slimes will still jump straight at you. They have a system.
 
+## What we’re trying for 0.1.0
+
+Imagine jumping over an archer’s first two shots. On the third, you keep your feet on the ground and watch the arrow sail over your head.
+
+The fun part is getting to fool it.
+
+That’s [one of the experiments](https://github.com/mara-strikes/Moonlit-Neighbors/issues/191) we’re planning for the first release. We also want to see what happens when [a charge misses](https://github.com/mara-strikes/Moonlit-Neighbors/issues/184), [a rabbit stops for a bite](https://github.com/mara-strikes/Moonlit-Neighbors/issues/165), or [your pet gets bored](https://github.com/mara-strikes/Moonlit-Neighbors/issues/163) while you spend ten minutes sorting chests.
+
 ## If it’s just the bats
 
 In single-player, point at the offending bat and press **L** to inspect it. Or press **K** to browse creatures by name.
