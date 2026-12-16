@@ -1,5 +1,6 @@
 using System;
 using MoonlitNeighbors.Common.Config;
+using MoonlitNeighbors.Common.NPCs;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.ID;
@@ -28,10 +29,26 @@ namespace MoonlitNeighbors.Common.Ambient
 	//    to a loose ring around the owner instead of idling
 	//    wherever the last fight ended.
 	//
-	// Deliberately not here: damage, attack rate, targeting
-	// rewrites (npc.target / ai[] are never touched; projectiles
-	// have no target field we may set), sentries (stationary by
-	// design; moving one would be grief), pets (cosmetic).
+	// Deliberately not here: damage, attack rate, sentries
+	// (stationary by design; moving one would be grief), pets
+	// (cosmetic). npc.target / ai[] are never touched either;
+	// projectiles have no target field we may set, so "targeting"
+	// here means only which valid hostile this minion leans
+	// toward, never a forced retarget of vanilla or modded AI.
+	//
+	// Targeting mode (#126, SummonTargetMode in world config):
+	// the owner's whip-marked target wins in every mode, as
+	// before. After that, ThreatPriority (the default) is the
+	// pre-#126 behaviour unchanged. Nearest picks what the
+	// minion reaches soonest. LowestHealth picks the non-boss
+	// enemy closest to dying (absolute life, then health
+	// fraction, then distance to the owner). LightCarrier picks
+	// a lit enemy (light on it at or over the carrier threshold,
+	// the same reading mutual darkness uses) over one standing
+	// in the dark, brightest first. NpcFocus picks a hostile
+	// closing on a town NPC first, closest to one next. Modes only
+	// reorder candidates inside the existing leash range; nothing
+	// reaches farther than ThreatPriority already did.
 	// Unknown modded minions get the same capped bias as vanilla
 	// ones: a velocity nudge cannot break a custom AI that is
 	// already steering, it just leans on it.
@@ -125,8 +142,16 @@ namespace MoonlitNeighbors.Common.Ambient
 					return m;
 			}
 
-			NPC best = null;
-			float bestScore = float.MaxValue;
+			// Invalid enum values (hand-edited config) fall back
+			// to the default mode instead of picking nothing.
+			SummonTargetMode mode = configMode;
+			if (!Enum.IsDefined(typeof(SummonTargetMode), mode))
+				mode = SummonTargetMode.ThreatPriority;
+			bool lightMode = mode == SummonTargetMode.LightCarrier;
+			bool npcMode = mode == SummonTargetMode.NpcFocus;
+			SummonTargetCandidate best = null;
+			SummonTargetCandidate bestKey = default;
+			bool haveBest = false;
 			float leashSq = LeashRange * LeashRange;
 			for (int i = 0; i < Main.maxNPCs; i++)
 			{
@@ -142,31 +167,77 @@ namespace MoonlitNeighbors.Common.Ambient
 				float distOwnerSq = Vector2.DistanceSquared(npc.Center, owner.Center);
 				if (distOwnerSq > leashSq)
 					continue;
-				float score = distOwnerSq;
-				// Closing on the owner outranks merely near:
-				// velocity toward the owner discounts the score.
 				Vector2 toOwner = owner.Center - npc.Center;
 				float distOwner = (float)Math.Sqrt(distOwnerSq);
+				bool closingOnOwner = false;
 				if (distOwner > 1f && distOwner < OwnerThreatRange)
 				{
 					float toward = Vector2.Dot(
 						npc.velocity, toOwner / distOwner);
-					if (toward > 0.5f)
-						score *= 0.25f;
+					closingOnOwner = toward > 0.5f;
 				}
-				// Bosses matter more than their distance says.
-				if (npc.boss)
-					score *= 0.5f;
-				// Slight preference for what this minion can
-				// actually reach soon.
-				score += Vector2.DistanceSquared(npc.Center, proj.Center) * 0.15f;
-				if (score < bestScore)
+				var cand = new SummonTargetCandidate
 				{
-					bestScore = score;
-					best = npc;
+					Npc = npc,
+					DistOwnerSq = distOwnerSq,
+					DistProjSq = Vector2.DistanceSquared(npc.Center, proj.Center),
+					ClosingOnOwner = closingOnOwner,
+					Boss = npc.boss,
+					Life = npc.life,
+					LifeFrac = npc.lifeMax > 0 ? npc.life / (float)npc.lifeMax : 1f,
+					Light = lightMode ? Affinities.LightAt(npc.Center) : 0f,
+					Lit = false,
+				};
+				cand.Lit = cand.Light >= LightCarrierThreshold;
+				if (npcMode)
+				{
+					NearestTownNpcInfo(npc, out cand.NpcDistSq, out cand.ClosingOnNpc);
+				}
+				if (!haveBest || SummonTargeting.Before(cand, bestKey, mode))
+				{
+					best = cand;
+					bestKey = cand;
+					haveBest = true;
 				}
 			}
-			return best;
+			return best?.Npc;
+		}
+
+		// Nearest active town NPC to a hostile, and whether the
+		// hostile is moving toward that NPC. One scan per hostile
+		// in NpcFocus mode only; town NPCs are few, and this runs
+		// on the existing 6-tick stagger. Hostiles well outside
+		// town range still get a large distance, never a miss.
+		internal static void NearestTownNpcInfo(NPC hostile,
+			out float distSq, out bool closing)
+		{
+			const float range = 40f * 16f;
+			distSq = range * range;
+			closing = false;
+			Vector2 nearest = Vector2.Zero;
+			bool found = false;
+			for (int i = 0; i < Main.maxNPCs; i++)
+			{
+				NPC town = Main.npc[i];
+				if (!town.active || !town.townNPC || town.life <= 0)
+					continue;
+				float dSq = Vector2.DistanceSquared(town.Center, hostile.Center);
+				if (dSq < distSq)
+				{
+					distSq = dSq;
+					nearest = town.Center;
+					found = true;
+				}
+			}
+			if (!found)
+				return;
+			Vector2 toNpc = nearest - hostile.Center;
+			float d = (float)Math.Sqrt(distSq);
+			if (d > 1f)
+			{
+				float toward = Vector2.Dot(hostile.velocity, toNpc / d);
+				closing = toward > 0.5f;
+			}
 		}
 
 		private static void CapSpeed(Projectile proj, float cap)
