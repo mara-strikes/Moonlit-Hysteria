@@ -22,6 +22,47 @@ namespace MoonlitNeighbors.Common.Config
 		public HostileSetting Setting;
 	}
 
+	// One sparse per-type affinity override (#124): only the axes
+	// whose Override flag is set replace the faction/trait profile
+	// for this creature type. Clearing every flag (or removing
+	// the row) returns the creature to the global table.
+	public class AffinityTypeRule
+	{
+		public NPCDefinition Npc = new NPCDefinition();
+
+		[DefaultValue(false)]
+		public bool OverrideLight;
+		[Range(-1f, 1f)]
+		[Increment(0.05f)]
+		[Slider]
+		[DefaultValue(0f)]
+		public float Light;
+
+		[DefaultValue(false)]
+		public bool OverrideWater;
+		[Range(-1f, 1f)]
+		[Increment(0.05f)]
+		[Slider]
+		[DefaultValue(0f)]
+		public float Water;
+
+		[DefaultValue(false)]
+		public bool OverrideLava;
+		[Range(-1f, 1f)]
+		[Increment(0.05f)]
+		[Slider]
+		[DefaultValue(0f)]
+		public float Lava;
+
+		[DefaultValue(false)]
+		public bool OverrideHoney;
+		[Range(-1f, 1f)]
+		[Increment(0.05f)]
+		[Slider]
+		[DefaultValue(0f)]
+		public float Honey;
+	}
+
 	// World rules. The host sets these; clients inherit them.
 	// Scope, tightened for testers: the core mod is enemy AI --
 	// director, probes, raids, adaptation, faction memory -- and
@@ -172,6 +213,11 @@ namespace MoonlitNeighbors.Common.Config
 
 		public List<AiTypeRule> TypeRules = new List<AiTypeRule>();
 
+		// Per-creature affinity overrides (#124). Sparse: a row
+		// only replaces the axes it flags, the rest of the
+		// creature's profile still comes from the global table.
+		public List<AffinityTypeRule> AffinityTypeRules = new List<AffinityTypeRule>();
+
 		// UI entry for presets: picking one applies its bundle.
 		[Header("Preset")]
 		[DefaultValue(MoonlitNeighborsPreset.Vanilla)]
@@ -198,6 +244,10 @@ namespace MoonlitNeighbors.Common.Config
 			// the values that just landed, or clients and preset
 			// swaps would run on a stale revision.
 			AiSettingsSystem.RefreshServer();
+			// Per-creature affinity overrides (#124) compile on
+			// the same pass, including the client-sync return
+			// below: a synced table must never run stale.
+			Affinities.RefreshOverrides();
 
 			if (Main.netMode == NetmodeID.MultiplayerClient)
 			{
