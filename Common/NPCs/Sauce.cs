@@ -46,7 +46,6 @@ namespace MoonlitNeighbors.Common.NPCs
 		Orbit,    // instinct weirdness: circle a point near you
 		Feint,    // tactician: short approach, then think better of it
 		Withdraw  // leave; the report is the point, not the fight
-							ApproachWatch, // brief approach when player turns away (0.1.0 experiment)
 	}
 
 	// Rare ambient presence. Not a raid, not a scout with a job:
@@ -54,6 +53,31 @@ namespace MoonlitNeighbors.Common.NPCs
 	// leaves. Era-capped (1 pre-hardmode, 2 from hardmode, paired
 	// only post-Plantera), long cooldowns, night-weighted; constant
 	// presence would be a gimmick, so it mostly doesn't happen.
+	internal struct LookAwayStep
+	{
+		private bool facing;
+		private bool spent;
+		private int until;
+		private Vector2 start;
+		internal bool Active { get; private set; }
+
+		internal bool Observe(int now, bool visible, bool watched, Vector2 position)
+		{
+			if (!visible || watched)
+				Active = false;
+			else if (facing && !spent)
+			{
+				spent = Active = true;
+				start = position;
+				until = now + 18;
+			}
+			facing = visible && watched;
+			if (Active && (now >= until || Vector2.DistanceSquared(start, position) >= 48f * 48f))
+				Active = false;
+			return Active;
+		}
+	}
+
 	public class SauceGlobalNPC : GlobalNPC
 	{
 		public override bool InstancePerEntity => true;
@@ -67,13 +91,8 @@ namespace MoonlitNeighbors.Common.NPCs
 		private TroopPerception perception;
 		private int watchFacingDwellUntilTick;
 		private bool watchFacingWasAway;
-						// Approach phase for #159: brief approach when player turns away.
-						// Default OFF; enabled via config or per-type rule.
-						private bool approachEnabled = false;
-						private int approachUntilTick;
-						private int approachDistance = 0;
-						private const int MaxApproachDistance = 300;
-						private const int ApproachDurationTicks = 25;
+		private LookAwayStep step;
+		private int observedFacing;
 		// Report bookkeeping (#55): where it came from, whose it
 		// was, and whether the report already landed. Killing the
 		// watcher before Withdraw completes means no report:
@@ -97,12 +116,10 @@ namespace MoonlitNeighbors.Common.NPCs
 			perception = default;
 			watchFacingDwellUntilTick = 0;
 			watchFacingWasAway = false;
+			step = default;
 			reportFaction = Faction.Wilds;
 			reportArc = EntryArc.West;
 			reported = true;
-						approachEnabled = false;
-						approachUntilTick = 0;
-						approachDistance = 0;
 		}
 
 		public override void SetDefaults(NPC npc) => ResetState();
@@ -123,9 +140,8 @@ namespace MoonlitNeighbors.Common.NPCs
 			reportArc = ArcFrom(npc.Center - player.Center);
 			reported = false;
 			watchFacingDwellUntilTick = now + 60;
+			step = default;
 			watchFacingWasAway = !PlayerFacingWatcher(npc, player);
-						// #159: brief approach when player turns away.
-						approachEnabled = true;
 			// Era-scaled weirdness (#55): pre-hardmode is curious
 			// (orbit/watch only, no feints even from tacticians),
 			// hardmode tests you, post-Plantera may come paired
@@ -163,9 +179,6 @@ namespace MoonlitNeighbors.Common.NPCs
 			if (reported)
 				return;
 			reported = true;
-						approachEnabled = false;
-						approachUntilTick = 0;
-						approachDistance = 0;
 			float attention = ThreatLedger.CurrentEra() switch
 			{
 				Era.PreBoss => 0.4f,
@@ -205,10 +218,13 @@ namespace MoonlitNeighbors.Common.NPCs
 			if (Main.netMode == NetmodeID.MultiplayerClient)
 				return;
 			int now = (int)Main.GameUpdateCount;
-			if ((now + npc.whoAmI) % 20 != 0)
+			if (!step.Active && (now + npc.whoAmI) % 20 != 0)
 				return;
 			if (phase == SaucePhase.None)
+			{
+				step = default;
 				return;
+			}
 			bool completingWithdrawal = false;
 			if (now >= phaseUntilTick)
 			{
@@ -222,32 +238,6 @@ namespace MoonlitNeighbors.Common.NPCs
 				else
 				{
 					completingWithdrawal = true;
-
-						// #159: approach phase when player turns away
-						if (approachEnabled && phase == SaucePhase.Watch && approachDistance < MaxApproachDistance) {
-							bool playerFacingIt = PlayerFacingWatcher(npc, player);
-							if (!playerFacingIt && approachDistance == 0) {
-						// First approach: player turns away, enter approach phase
-						phase = SaucePhase.ApproachWatch;
-						approachUntilTick = now + ApproachDurationTicks;
-						}
-							else if (phase == SaucePhase.ApproachWatch) {
-						// Approach phase: track distance and freeze if player faces it
-						float distToLastSeen = Vector2.Distance(npc.Center, perception.LastSeenCenter);
-						approachDistance = (int)(distToLastSeen - perception.DistanceBand);
-						if (approachDistance < 0) approachDistance = 0;
-						if (playerFacingIt) {
-							// Player faces watcher: freeze approach, stay in Watch
-							phase = SaucePhase.Watch;
-							approachUntilTick = 0;
-						}
-						else if (now >= approachUntilTick || approachDistance >= MaxApproachDistance) {
-							// Approach duration expired or max distance reached: revert to Watch
-							phase = SaucePhase.Watch;
-							approachUntilTick = 0;
-						}
-							}
-						}
 				}
 			}
 
@@ -260,9 +250,6 @@ namespace MoonlitNeighbors.Common.NPCs
 			{
 				phase = SaucePhase.None;
 				reported = true;
-						approachEnabled = false;
-						approachUntilTick = 0;
-						approachDistance = 0;
 				targetPlayer = -1;
 				SteerGlobalNPC.ClearSteer(npc, SteerOwner.Sauce);
 				return;
@@ -274,9 +261,6 @@ namespace MoonlitNeighbors.Common.NPCs
 			{
 				phase = SaucePhase.None;
 				reported = true;
-						approachEnabled = false;
-						approachUntilTick = 0;
-						approachDistance = 0;
 				targetPlayer = -1;
 				SteerGlobalNPC.ClearSteer(npc, SteerOwner.Sauce);
 				return;
@@ -288,9 +272,6 @@ namespace MoonlitNeighbors.Common.NPCs
 			{
 				phase = SaucePhase.None;
 				reported = true;
-						approachEnabled = false;
-						approachUntilTick = 0;
-						approachDistance = 0;
 				targetPlayer = -1;
 				SteerGlobalNPC.ClearSteer(npc, SteerOwner.Sauce);
 				return;
@@ -315,7 +296,12 @@ namespace MoonlitNeighbors.Common.NPCs
 			// Go dark or sprint away and the snapshot stays
 			// behind you; the watcher watches where you were.
 			PerceptionVerdict verdict = Perception.Evaluate(npc, player);
-			if (dist < 1400f &&
+			bool experiment = phase == SaucePhase.Watch && config != null &&
+				config.AllowsLookAway(npc.type);
+			bool clear = !experiment || (dist < 1400f &&
+				Collision.CanHitLine(npc.position, npc.width, npc.height,
+					player.position, player.width, player.height));
+			if (clear && dist < 1400f &&
 				(verdict.State == PerceptionState.Perceived ||
 				 verdict.State == PerceptionState.Disabled))
 				perception = Snapshot(npc, player, now);
@@ -340,17 +326,27 @@ namespace MoonlitNeighbors.Common.NPCs
 				phaseUntilTick = now + 60 * 4;
 			}
 
+			if (phase == SaucePhase.Watch && experiment)
+			{
+				bool visible = clear && facingCueObservable;
+				// Crossing the watcher without turning is not a facing cue.
+				if (!step.Active && !playerFacingIt && player.direction == observedFacing)
+					visible = false;
+				observedFacing = visible ? player.direction : 0;
+				if (step.Observe(now, visible, playerFacingIt, npc.Center))
+				{
+					SteerGlobalNPC.SetSteer(npc, SteerMode.BiasToward,
+						perception.LastSeenCenter, 0.24f, 2, 0f,
+						SteerPriority.Normal, SteerOwner.Sauce);
+					return;
+				}
+			}
+			else
+				step.Observe(now, false, false, npc.Center);
+
 			switch (phase)
 			{
 				case SaucePhase.Watch:
-						case SaucePhase.ApproachWatch:
-							// #159: brief approach when player turns away.
-							// Approach up to MaxApproachDistance from last seen position.
-							Vector2 approachAnchor = perception.LastSeenCenter;
-							SteerGlobalNPC.SetSteer(npc, SteerMode.BiasToward,
-						approachAnchor, 0.24f, 25, 0f,
-								SteerPriority.Normal, SteerOwner.Sauce);
-							break;
 					// Hold at the edge of the light, offset to one
 					// side so it is not dead-centre in your path.
 					Vector2 watchAnchor = perception.LastSeenCenter +
@@ -521,4 +517,3 @@ namespace MoonlitNeighbors.Common.NPCs
 		}
 	}
 }
-
