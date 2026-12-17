@@ -1,6 +1,13 @@
 Mods: {
 	MoonlitNeighbors: {
 		Messages: {
+			DamageScopeWorld: "{0}% (World)"
+			DamageScopeNeutral: "{0}% (Neutral)"
+			DamageScopeNeutralCalm: "100% (Neutral, Calm)"
+			DamageScopePersonal: "{0}% (Personal)"
+			DamageScopePersonalClamped: "{0}% (Personal, clamped to host {1}-{2}%)"
+			DamageScopeWorldDenied: "{0}% (World, host disallows personal)"
+			DamageStatusNotice: "PvE damage: Outgoing {0}, Incoming {1}."
 			Join2: "{0} {1}"
 			ForecastScout: A scout was seen near town today, so keep an eye out tonight.
 			ForecastFullMoonBusy: The moon is full tonight and the town has drawn a lot of attention, so expect company.
@@ -157,13 +164,17 @@ Mods: {
 					Label: Scent strength
 					Tooltip: How strongly scent bends enemy movement. 1 is normal, 0.5 is subtle, 2 is theatrical. Optional experimental; only matters while scent trails are on.
 				}
-				HearingEnabled: {
-					Label: Hearing
-					Tooltip: Enemies that have not seen you still hear nearby noise. Gunfire, mining and loud swings draw them to the neighbourhood of the sound, where they stop and look around. They learn nothing exact: no position, no target, and walls and rain muffle the sound. Dumb enemies ignore noise. Optional experimental, on by default; off leaves the core enemy AI game intact.
+				IdleLightSeekingEnabled: {
+					Label: Idle light seeking
+					Tooltip: Calm residents can move toward lighting they prefer. Off by default.
 				}
-				HearingStrength: {
-					Label: Hearing strength
-					Tooltip: How strongly nearby noise draws unperceiving enemies to investigate. 1 is normal, 0.5 is subtle, 2 is theatrical. Optional experimental; only matters while hearing is on.
+				IdleLightBias: {
+					Label: Idle light bias
+					Tooltip: 0 disables the bias; 1 gives residents the full effect of their light preference.
+				}
+				IdleLightInterval: {
+					Label: Idle light check interval
+					Tooltip: Ticks between a resident's checks for preferred lighting. A lower value checks more often.
 				}
 				EcologyEnabled: {
 					Label: Hunger and satiation
@@ -210,10 +221,27 @@ Mods: {
 				DisplayName: Personal Settings
 				Headers: {
 					PersonalPressure: Just you
+					PersonalBalance: Personal PvE damage
 				}
 				PersonalPressure: {
 					Label: Personal pressure
 					Tooltip: 100 is normal. Lower it toward 0 and raids mostly leave you alone. Raise it toward 200 and scouts and leaders focus on you, with better payout. Other players do not see this setting.
+				}
+				OverrideOutgoingPvEDamage: {
+					Label: Override outgoing PvE damage
+					Tooltip: Use your personal outgoing setting when the host allows it.
+				}
+				PersonalOutgoingPvEDamage: {
+					Label: Personal outgoing PvE damage
+					Tooltip: Damage you deal in PvE, as a percentage. 100 is normal; host limits apply.
+				}
+				OverrideIncomingPvEDamage: {
+					Label: Override incoming PvE damage
+					Tooltip: Use your personal incoming setting when the host allows it.
+				}
+				PersonalIncomingPvEDamage: {
+					Label: Personal incoming PvE damage
+					Tooltip: Damage you take in PvE, as a percentage. 100 is normal; host limits apply.
 				}
 				ChattinessLevel: {
 					Label: Chattiness
