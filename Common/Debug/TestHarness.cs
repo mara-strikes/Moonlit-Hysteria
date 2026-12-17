@@ -2106,6 +2106,7 @@ private static void RunLastSeenFixtures()
 			if (ClassifyMode) { RunClassify(); return; }
 			if (DarkMode) { RunDarkSetup(); return; }
 			if (SoakStage.Length > 0) { RunSoak(); return; }
+		if (IdleLightMode) { RunIdleLightFixtures(); return; }
 			// Fresh world should only have the Guide; clear any town NPCs
 			// so layouts do not accumulate across runs.
 			for (int i = 0; i < Main.maxNPCs; i++)
